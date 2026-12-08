@@ -24,6 +24,7 @@ The engine is game-neutral, and each game is a package of rules on top of it (Ta
 | `spades` | Partnership Spades for four players, as Pagat.com describes the standard game, and how it describes a hand to a model |
 | `spades/extension` | The Spades extension's identity |
 | `spades/cmd/dinah-spades` | The Spades extension's backend program |
+| `bridge` | Chicago bridge for four players, as Pagat.com describes it; the rules only, with the extension to come |
 | `holdem/web`, `spades/web` | Each extension's pages, placeholders for now |
 | `tools` | The packaging script, and the program that writes and checks a package's inventory |
 
