@@ -40,22 +40,43 @@ func (s *store) Save(ctx context.Context, key string, data []byte) error {
 		// writing it again needs no room.
 		return hostData{}.Save(ctx, key, data)
 	}
+	return s.SaveAll(ctx, []engine.Document{{Key: key, Data: data}})
+}
+
+// SaveAll saves several documents under one hold of the write lock: one
+// check for room counting every document not yet stored, then every write
+// in order. A table finishes a hand through it, so no other creation can
+// come between the hand's document and the table that records the hand as
+// finished, and find the hand still in progress.
+func (s *store) SaveAll(ctx context.Context, docs []engine.Document) error {
 	s.lock()
 	defer s.unlock()
+	if s.b.beforeWrite != nil {
+		s.b.beforeWrite()
+	}
 	all, err := names(ctx)
 	if err != nil {
 		return err
 	}
-	if !slices.Contains(all, key) {
-		if err := s.makeRoom(ctx, all); err != nil {
-			return err
+	fresh := 0
+	for _, d := range docs {
+		if !slices.Contains(all, d.Key) {
+			fresh++
 		}
 	}
-	if err := (hostData{}).Save(ctx, key, data); err != nil {
+	if err := s.makeRoom(ctx, all, fresh); err != nil {
 		return err
 	}
-	if _, hand, ok := engine.ParseKey(key); ok && hand == 0 {
-		s.known.Store(key, true)
+	for i, d := range docs {
+		if i > 0 && s.b.betweenWrites != nil {
+			s.b.betweenWrites(d.Key)
+		}
+		if err := (hostData{}).Save(ctx, d.Key, d.Data); err != nil {
+			return err
+		}
+		if _, hand, ok := engine.ParseKey(d.Key); ok && hand == 0 {
+			s.known.Store(d.Key, true)
+		}
 	}
 	return nil
 }
@@ -102,15 +123,16 @@ func orphans(all []string, tables map[string]engine.TableInfo) []string {
 	return out
 }
 
-// makeRoom makes room for one more document when the store is full. It
+// makeRoom makes room for fresh new documents when the store cannot take
+// them. It
 // deletes the hand documents no table refers to, then the oldest finished
 // hands of the least recently played table, then of the next, and so on.
 // A table's own document and a hand in progress are never deleted. A
 // deletion that fails leaves a document that is found again next time.
 // The caller holds the write lock.
-func (s *store) makeRoom(ctx context.Context, all []string) error {
+func (s *store) makeRoom(ctx context.Context, all []string, fresh int) error {
 	max := s.b.MaxDocuments
-	if len(all) < max {
+	if fresh == 0 || len(all)+fresh <= max {
 		return nil
 	}
 	tables, err := tablesIn(ctx, all)
@@ -125,10 +147,10 @@ func (s *store) makeRoom(ctx context.Context, all []string) error {
 			gone[n] = true
 		}
 	}
-	if count < max {
+	if count+fresh <= max {
 		return nil
 	}
-	need := count - max + 1
+	need := count + fresh - max
 	if freed := dropOldest(ctx, all, tables, gone, need+pruneSlack); freed < need {
 		return fmt.Errorf("there is no room for another document among the %d Dinah keeps for this extension", max)
 	}

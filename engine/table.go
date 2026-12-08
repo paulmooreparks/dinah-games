@@ -42,6 +42,21 @@ type Data interface {
 // tables, and those named by HandKey are their finished hands.
 func TableKey(id string) string { return "table-" + id }
 
+// Document is one document to save: its key and its content.
+type Document struct {
+	Key  string
+	Data []byte
+}
+
+// Batcher is implemented by a data port that can save several documents
+// as one step: one check for room that counts every new document, then
+// every write, with nothing else let in between. A table finishes a hand
+// through it, so that the hand's document and the table that records the
+// hand as finished are published together.
+type Batcher interface {
+	SaveAll(ctx context.Context, docs []Document) error
+}
+
 // HandKey is the name of a finished hand's document, written once when the
 // hand ends.
 func HandKey(id string, number int) string { return fmt.Sprintf("hand-%s-%d", id, number) }
@@ -565,17 +580,23 @@ func OpenTable(ctx context.Context, data Data, id string, rules Rules, seeds io.
 // state holds the seed of a hand in progress, so a backend keeps it where
 // only the table's owner can read it. The caller holds the lock.
 func (t *Table) save(ctx context.Context, s *state) error {
+	raw, err := t.encode(s)
+	if err != nil {
+		return err
+	}
+	return t.data.Save(ctx, TableKey(t.id), raw)
+}
+
+// encode writes a state and the usage as the table's saved document. The
+// caller holds the lock.
+func (t *Table) encode(s *state) ([]byte, error) {
 	sv := savedTable{Settings: s.settings, Seats: s.seats, Status: s.status, PauseAsked: s.pauseAsked, EndAsked: s.endAsked,
 		Game: s.game, Standings: s.standings, Winners: s.winners, Hands: s.hands, Recent: s.recent, Lobby: s.lobby, TalkDue: s.talkDue,
 		Played: s.played, Meta: s.meta, Usage: t.usage}
 	if s.current != nil {
 		sv.Current = s.current.record
 	}
-	raw, err := json.Marshal(sv)
-	if err != nil {
-		return err
-	}
-	return t.data.Save(ctx, TableKey(t.id), raw)
+	return json.Marshal(sv)
 }
 
 // stage copies the table's state for a change. Finished records and the
@@ -633,6 +654,41 @@ func (t *Table) commit(ctx context.Context, fn func(s *state) error) error {
 		return err
 	}
 	if err := t.save(ctx, s); err != nil {
+		return err
+	}
+	t.s = s
+	return nil
+}
+
+// commitWith makes a change that also writes other documents, saved before
+// the table that refers to them. Through a Batcher they are saved with the
+// table as one step; otherwise one at a time, the table last. Either way
+// the change takes effect only when every save has succeeded. The caller
+// holds the lock.
+func (t *Table) commitWith(ctx context.Context, fn func(s *state) ([]Document, error)) error {
+	s, err := t.stage()
+	if err != nil {
+		return err
+	}
+	docs, err := fn(s)
+	if err != nil {
+		return err
+	}
+	raw, err := t.encode(s)
+	if err != nil {
+		return err
+	}
+	docs = append(docs, Document{Key: TableKey(t.id), Data: raw})
+	if b, ok := t.data.(Batcher); ok {
+		err = b.SaveAll(ctx, docs)
+	} else {
+		for _, d := range docs {
+			if err = t.data.Save(ctx, d.Key, d.Data); err != nil {
+				break
+			}
+		}
+	}
+	if err != nil {
 		return err
 	}
 	t.s = s
@@ -828,18 +884,18 @@ func (t *Table) Advance(ctx context.Context, players Players) (Step, error) {
 	if len(turns) == 0 {
 		defer t.mu.Unlock()
 		n := cur.record.Number
-		err := t.commit(ctx, func(s *state) error {
+		err := t.commitWith(ctx, func(s *state) ([]Document, error) {
 			// The finished hand is written once, under a key of its own,
-			// before the table that refers to it is saved.
+			// with the table that records it as finished.
 			rec := s.endHand(t.now())
 			// The hand's usage goes into its own document. Usage that
 			// arrives later still counts for the seat and the game.
 			rec.Usage = copyUsageMap(t.usage.Hands[n])
 			raw, err := json.Marshal(rec)
 			if err != nil {
-				return err
+				return nil, err
 			}
-			return t.data.Save(ctx, HandKey(t.id, n), raw)
+			return []Document{{Key: HandKey(t.id, n), Data: raw}}, nil
 		})
 		if err == nil {
 			for h := range t.usage.Hands {

@@ -70,6 +70,41 @@ type Backend struct {
 	// store is the tables' data port, which guards every write that can
 	// create a document.
 	store *store
+
+	// beforeWrite and betweenWrites, when set by a test, are called inside
+	// the write lock: before a save looks for room, and between the
+	// documents of one save.
+	beforeWrite   func()
+	betweenWrites func(next string)
+	unbatchedPort bool
+}
+
+// unbatched is the store without its batched save, so that a table saves
+// a finished hand and itself one at a time. Tests use it to show the gap
+// the batched save closes.
+type unbatched struct{ s *store }
+
+func (u unbatched) Load(ctx context.Context, key string) ([]byte, error) { return u.s.Load(ctx, key) }
+func (u unbatched) Save(ctx context.Context, key string, data []byte) error {
+	return u.s.Save(ctx, key, data)
+}
+func (u unbatched) Delete(ctx context.Context, key string) error { return u.s.Delete(ctx, key) }
+
+// SetUnbatched makes tables opened from now on save one document at a
+// time, as before the batched save, for a test that shows the difference.
+func (b *Backend) SetUnbatched(on bool) { b.unbatchedPort = on }
+
+func (b *Backend) port() engine.Data {
+	if b.unbatchedPort {
+		return unbatched{b.store}
+	}
+	return b.store
+}
+
+// SetWriteHooks sets functions a test uses to hold a save inside the write
+// lock, before it looks for room and between its documents.
+func (b *Backend) SetWriteHooks(before func(), between func(next string)) {
+	b.beforeWrite, b.betweenWrites = before, between
 }
 
 type openTable struct {
@@ -80,7 +115,10 @@ type openTable struct {
 // New makes a backend. seeds is the source of each hand's seed and of the
 // tables' IDs; the extension passes crypto/rand.Reader.
 func New(game Game, seeds io.Reader) *Backend {
-	b := &Backend{game: game, seeds: seeds, now: time.Now, MaxDocuments: MaxDocuments, tables: map[string]*openTable{}}
+	// Every table and the table IDs share the seed source, from many
+	// actions at once, so its reads are taken one at a time whatever
+	// source is given.
+	b := &Backend{game: game, seeds: &lockedReader{r: seeds}, now: time.Now, MaxDocuments: MaxDocuments, tables: map[string]*openTable{}}
 	b.store = &store{b: b}
 	return b
 }
@@ -381,7 +419,7 @@ func (b *Backend) newTable(ctx context.Context, in newTableInput) (any, error) {
 	}
 	// A new table starts playing; the window then calls advance. Its one
 	// write goes through the store, which makes room for it.
-	tb, err := engine.CreateTable(ctx, b.store, id, rules, settings, b.seeds, meta, specs, true)
+	tb, err := engine.CreateTable(ctx, b.port(), id, rules, settings, b.seeds, meta, specs, true)
 	if err != nil {
 		return nil, err
 	}
@@ -422,7 +460,7 @@ func (b *Backend) open(ctx context.Context, id string) (*openTable, error) {
 		return nil, err
 	}
 	b.store.known.Store(engine.TableKey(id), true)
-	tb, err := engine.OpenTable(ctx, b.store, id, rules, b.seeds)
+	tb, err := engine.OpenTable(ctx, b.port(), id, rules, b.seeds)
 	if err != nil {
 		return nil, err
 	}
@@ -492,4 +530,16 @@ func (b *Backend) Hand(ctx context.Context, h Caller, table string, number int) 
 		return engine.HandRecord{}, err
 	}
 	return ot.table.HandRecord(ctx, number)
+}
+
+// lockedReader reads from a source one caller at a time.
+type lockedReader struct {
+	mu sync.Mutex
+	r  io.Reader
+}
+
+func (l *lockedReader) Read(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.r.Read(p)
 }
