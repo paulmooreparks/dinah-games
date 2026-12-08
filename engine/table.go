@@ -31,6 +31,17 @@ type Data interface {
 	Save(ctx context.Context, key string, data []byte) error
 }
 
+// Limited is implemented by a data port whose documents have a size
+// limit. A table saved through it drops its oldest finished hands as far
+// as it must to fit, so that a long game never outgrows its store.
+type Limited interface {
+	Limit() int
+}
+
+// ErrTooLarge is returned when a table does not fit its data port's limit
+// even with no finished hands kept.
+var ErrTooLarge = errors.New("the table is too large to save")
+
 // ErrNoTable is returned by Data.Load for a key with nothing saved.
 var ErrNoTable = errors.New("there is no such table")
 
@@ -41,7 +52,7 @@ var ErrUnplayable = errors.New("the answer could not be played")
 
 // HistoryKept is how many finished hands a table keeps, oldest dropped
 // first, so that a saved table stays within a host's document limit.
-const HistoryKept = 100
+const HistoryKept = 40
 
 // ErrBusy refuses an action while another action on the table is asking a
 // model for its move.
@@ -362,6 +373,20 @@ func (t *Table) save(ctx context.Context, s *state) error {
 	raw, err := json.Marshal(sv)
 	if err != nil {
 		return err
+	}
+	if l, ok := t.data.(Limited); ok {
+		for len(raw) > l.Limit() {
+			if len(s.history) == 0 {
+				return fmt.Errorf("%w: %d bytes against a limit of %d", ErrTooLarge, len(raw), l.Limit())
+			}
+			// Drop the oldest kept hands, a quarter at a time, and try again.
+			drop := max(1, len(s.history)/4)
+			s.history = slices.Clone(s.history[drop:])
+			sv.History = s.history
+			if raw, err = json.Marshal(sv); err != nil {
+				return err
+			}
+		}
 	}
 	return t.data.Save(ctx, t.key, raw)
 }

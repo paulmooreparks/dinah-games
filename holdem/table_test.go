@@ -956,3 +956,43 @@ func TestEveryChangeIsRefusedWhenItsSaveFails(t *testing.T) {
 		}
 	}
 }
+
+// TestATableTrimsItsHistoryToFitItsStore gives the table a data port with a
+// small limit and checks that play goes on, keeping fewer hands.
+func TestATableTrimsItsHistoryToFitItsStore(t *testing.T) {
+	mem := enginetest.NewMemData()
+	mem.Max = 40000
+	data := enginetest.LimitedData{MemData: mem}
+	tb, err := engine.NewTable(bg, data, "t1", testRules, engine.Settings{}, enginetest.SeedSource(8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	players := enginetest.NewStandIns()
+	for i := 0; i < 4; i++ {
+		id, _ := tb.AddSeat(bg, engine.SeatSpec{Kind: engine.ModelSeat, Name: fmt.Sprintf("P%d", i+1)})
+		players.Add(id, uint64(i+20), false)
+	}
+	tb.Play(bg)
+	played := 0
+	enginetest.Drive(t, tb, players, func(st engine.Step) bool {
+		if st.Kind == engine.StepHandOver {
+			played = st.Hand
+		}
+		return played == 30
+	}, nil)
+	kept := tb.History()
+	if len(kept) >= 30 || len(kept) == 0 || kept[len(kept)-1].Number != 30 {
+		t.Fatalf("kept %d hands, the last numbered %d", len(kept), kept[len(kept)-1].Number)
+	}
+	re, err := engine.OpenTable(bg, data, "t1", testRules, enginetest.SeedSource(9))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(re.History()) != len(kept) {
+		t.Fatal("the saved table kept a different history")
+	}
+	enginetest.Deal(t, re, players)
+	if h := re.History(); len(h) > 0 && h[len(h)-1].Number != 30 {
+		t.Fatal("hand numbering restarted after trimming")
+	}
+}

@@ -44,6 +44,18 @@ func (t *Table) Seat(id SeatID) Seat {
 	return Seat{}
 }
 
+// Seats returns a copy of every seat the table has had, those who left
+// included.
+func (t *Table) Seats() []Seat {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]Seat, 0, len(t.s.seats))
+	for _, s := range t.s.seats {
+		out = append(out, t.seatOut(s))
+	}
+	return out
+}
+
 // Partnerships returns the rules' partnerships for the seated players.
 func (t *Table) Partnerships() [][]SeatID {
 	t.mu.Lock()

@@ -23,7 +23,15 @@ type MemData struct {
 	m         map[string][]byte
 	Saves     int
 	FailSaves bool
+	// Max, when above zero, is the largest document the port takes. A
+	// table then trims its history to fit, and a save over it fails.
+	Max int
 }
+
+// LimitedData is a MemData that tells the table its limit.
+type LimitedData struct{ *MemData }
+
+func (d LimitedData) Limit() int { return d.Max }
 
 // NewMemData returns an empty data port.
 func NewMemData() *MemData { return &MemData{m: map[string][]byte{}} }
@@ -49,6 +57,9 @@ func (d *MemData) Save(ctx context.Context, key string, data []byte) error {
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if d.Max > 0 && len(data) > d.Max {
+		return fmt.Errorf("the document %s is %d bytes, over the limit of %d", key, len(data), d.Max)
 	}
 	d.m[key] = slices.Clone(data)
 	d.Saves++

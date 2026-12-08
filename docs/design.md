@@ -84,6 +84,16 @@ The table reaches the outside world through two small interfaces, which a game's
 
 *Note.* A backend keeps each open table in memory, so that usage reported during a cancelled action is saved by the next one. Usage reported after the backend has stopped is lost from the table's record, though Dinah's own usage readout still counts the call.
 
+## Model seats
+
+Before a model seat's first hand, the table asks the model for a name to play under and a bio of at most three sentences, which every other player reads. A model that declines plays under its model's name and is not asked again. On its turn a model seat is sent the game's rules, its own situation, every seat's name and bio, the log lines it may see (talk included), the last three hands, and its legal moves. Hold 'Em describes the situation in words, built from the seat's own view; a game that does not describe it sends the seat's view as JSON. With the table setting for talk between hands turned on (it is off by default, since it costs a model call per seat per hand), each model seat may also say one line after every hand.
+
+A model answers with one JSON object, fenced or not. An answer with no readable move counts like an illegal move, so the seat is told why and asked once more. Each call's cost goes into the table's usage, whether or not the call succeeded.
+
+## The extension backend
+
+Every game's extension shares one backend, which serves the actions models, tables, new-table, open, advance, move, pause, end, add-player and leave. It keeps each open table in memory and reaches models and storage only through the host services of the action it is serving: host.models and host.ask for the models, and host.data for the tables, each kept as one private document. A private document is at most 1 MiB, so a table keeps its last 40 finished hands, and it drops older ones still if a save would not otherwise fit. A six-seat game with talk between hands measures about 350 KB.
+
 ## Hold 'Em's rules
 
 Heads up, the button posts the small blind and acts first before the flop and last after it. With three or more players, the two seats after the button post the blinds, and the seat after the big blind acts first before the flop. A raise must be at least the size of the last full raise, and the big blind counts as the first. An all-in for less than a full raise does not reopen the betting for a player who has already acted, unless the all-ins since that player last acted add up to a full raise, as the Poker TDA rule "Re-Opening the Bet" has it. Pots are split by what each player put in, and an odd chip goes to the first winner after the button.

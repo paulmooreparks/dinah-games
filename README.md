@@ -14,10 +14,14 @@ The engine is game-neutral, and each game is a package of rules on top of it (Ta
 |---|---|
 | `engine` | The table, the interfaces a game implements, seeds, the tagged log and replay |
 | `engine/enginetest` | Stand-in players and storage for testing a game at the table |
+| `engine/modelseat` | The model seat: a request for the model, and its JSON answer read back as a move |
+| `backend` | The backend every game's extension shares, over Dinah's host services |
 | `cards` | Playing cards and a deck shuffled from a seed |
-| `holdem` | No-Limit Texas Hold 'Em's rules and its hand evaluator |
+| `holdem` | No-Limit Texas Hold 'Em's rules, its hand evaluator and how it describes a hand to a model |
+| `holdem/extension` | The Hold 'Em extension's manifest and game settings |
+| `holdem/cmd/dinah-holdem` | The Hold 'Em extension's backend program |
 
-*Note.* The Hold 'Em extension's backend, manifest and pages will join the `holdem` folder.
+*Note.* The manifest is a draft until the extension SDK release that adds the models.ask and data.private permissions. The extension's pages are not yet built.
 
 The design, and the reasons for it, are in [docs/design.md](docs/design.md).
 
