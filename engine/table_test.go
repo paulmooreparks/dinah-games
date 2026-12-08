@@ -135,10 +135,7 @@ func TestAGameThatNeedsAPlayerPausesUntilOneSitsDown(t *testing.T) {
 	if err := tb.Play(bg); err != nil {
 		t.Fatal(err)
 	}
-	st, err := tb.Advance(bg, players)
-	if err != nil || st.Kind != engine.StepDealt {
-		t.Fatalf("play did not resume: %+v %v", st, err)
-	}
+	enginetest.Deal(t, tb, players)
 }
 
 func TestPlayRefusesATableWithTooFewPlayers(t *testing.T) {

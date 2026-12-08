@@ -34,6 +34,15 @@ type Data interface {
 // ErrNoTable is returned by Data.Load for a key with nothing saved.
 var ErrNoTable = errors.New("there is no such table")
 
+// ErrUnplayable is wrapped by a player port's error when the model answered
+// but the answer holds no move that can be read. The table sends the seat
+// the reason and asks once more, as it does for an illegal move.
+var ErrUnplayable = errors.New("the answer could not be played")
+
+// HistoryKept is how many finished hands a table keeps, oldest dropped
+// first, so that a saved table stays within a host's document limit.
+const HistoryKept = 100
+
 // ErrBusy refuses an action while another action on the table is asking a
 // model for its move.
 var ErrBusy = errors.New("the table is busy with another move")
@@ -71,6 +80,9 @@ type Settings struct {
 	// cap by default.
 	UsageCapUnit string  `json:"usageCapUnit,omitempty"`
 	UsageCap     float64 `json:"usageCap,omitempty"`
+	// TalkBetweenHands asks each model seat for a line of talk after every
+	// hand. It costs a model call per seat per hand, so it is off by default.
+	TalkBetweenHands bool `json:"talkBetweenHands,omitempty"`
 }
 
 // SeatSpec describes a seat to add.
@@ -94,28 +106,65 @@ type Seat struct {
 	Leaving  bool               `json:"leaving,omitempty"` // leaves when the hand in progress ends
 	Left     bool               `json:"left,omitempty"`
 	Usage    map[string]float64 `json:"usage,omitempty"` // filled in when a seat is read
-	Moves    int                `json:"moves"`
-	Faults   int                `json:"faults"` // moves the table made for the seat
+	// Introduced says a model seat has been asked for its name and bio, so
+	// that a model that declined is not asked again.
+	Introduced bool `json:"introduced,omitempty"`
+	Moves      int  `json:"moves"`
+	Faults     int  `json:"faults"` // moves the table made for the seat
 }
 
 func (s *Seat) active() bool { return !s.Left && !s.Joining }
 
-// Decision is what a seat is asked.
-type Decision struct {
-	Hand  int             // the hand's number at the table
-	Turn  Turn            // the decision and its options
-	View  json.RawMessage // the hand as the deciding seat may see it
-	Log   []Entry         // the hand's log as the deciding seat may see it
-	Retry string          // the reason the last answer could not be played
+// Purpose says what a model seat is asked for.
+type Purpose string
+
+const (
+	AskMove      Purpose = ""          // a move, with an optional line of talk
+	AskIntroduce Purpose = "introduce" // a name and a bio, before the seat's first hand
+	AskTalk      Purpose = "talk"      // an optional line of talk between hands
+)
+
+// SeatInfo is what every player may know about a seat.
+type SeatInfo struct {
+	ID   SeatID   `json:"id"`
+	Kind SeatKind `json:"kind"`
+	Name string   `json:"name"`
+	Bio  string   `json:"bio,omitempty"`
+	Left bool     `json:"left,omitempty"`
 }
 
-// Answer is a seat's move, a line of talk beside it, and what the answer
-// cost in the provider's own units.
+// HandSummary is what everyone may see of a finished hand.
+type HandSummary struct {
+	Number  int             `json:"number"`
+	Summary json.RawMessage `json:"summary"`
+}
+
+// Decision is what a seat is asked.
+type Decision struct {
+	Purpose Purpose
+	Hand    int             // the hand's number at the table
+	Turn    Turn            // the decision and its options, for a move
+	View    json.RawMessage // the hand as the deciding seat may see it
+	Log     []Entry         // the log lines the deciding seat may see
+	Seats   []SeatInfo      // every seat, with its name and bio
+	Recent  []HandSummary   // the last few finished hands
+	Players int             // how many players are seated
+	Retry   string          // the reason the last answer could not be played
+}
+
+// Answer is a seat's move, a line of talk beside it, its name and bio when
+// it was asked to introduce itself, and what the answer cost in the
+// provider's own units.
 type Answer struct {
 	Move  Move
 	Say   string
+	Name  string
+	Bio   string
 	Usage map[string]float64
 }
+
+// recentHands is how many finished hands a decision summarises.
+const recentHands = 3
 
 // Entry is one line of a hand's log.
 type Entry struct {
@@ -173,6 +222,9 @@ type state struct {
 	game       json.RawMessage
 	standings  []Standing
 	history    []HandRecord // a finished record is never changed
+	hands      int          // hands dealt, including those dropped from history
+	lobby      []Event      // talk between hands, logged with the next hand
+	talkDue    []SeatID     // seats still to be asked for talk between hands
 	current    *liveHand
 	last       *liveHand // never changed once its hand is over
 }
@@ -238,6 +290,9 @@ type savedTable struct {
 	Game       json.RawMessage `json:"game,omitempty"`
 	Standings  []Standing      `json:"standings,omitempty"`
 	History    []HandRecord    `json:"history"`
+	Hands      int             `json:"hands,omitempty"`
+	Lobby      []Event         `json:"lobby,omitempty"`
+	TalkDue    []SeatID        `json:"talkDue,omitempty"`
 	Current    *HandRecord     `json:"current,omitempty"`
 	Usage      usageBook       `json:"usage"`
 }
@@ -265,7 +320,10 @@ func OpenTable(ctx context.Context, data Data, key string, rules Rules, seeds io
 		return nil, fmt.Errorf("reading the table: %w", err)
 	}
 	s := &state{settings: sv.Settings, seats: sv.Seats, status: sv.Status, pauseAsked: sv.PauseAsked, endAsked: sv.EndAsked,
-		game: sv.Game, standings: sv.Standings, history: sv.History}
+		game: sv.Game, standings: sv.Standings, history: sv.History, hands: sv.Hands, lobby: sv.Lobby, talkDue: sv.TalkDue}
+	if s.hands == 0 && len(s.history) > 0 {
+		s.hands = s.history[len(s.history)-1].Number
+	}
 	if sv.Current != nil {
 		h, err := Rebuild(rules, sv.Current, nil)
 		if err != nil {
@@ -297,7 +355,7 @@ func OpenTable(ctx context.Context, data Data, key string, rules Rules, seeds io
 // only the table's owner can read it. The caller holds the lock.
 func (t *Table) save(ctx context.Context, s *state) error {
 	sv := savedTable{Settings: s.settings, Seats: s.seats, Status: s.status, PauseAsked: s.pauseAsked, EndAsked: s.endAsked,
-		Game: s.game, Standings: s.standings, History: s.history, Usage: t.usage}
+		Game: s.game, Standings: s.standings, History: s.history, Hands: s.hands, Lobby: s.lobby, TalkDue: s.talkDue, Usage: t.usage}
 	if s.current != nil {
 		sv.Current = s.current.record
 	}
@@ -322,6 +380,8 @@ func (t *Table) stage() (*state, error) {
 	}
 	s.standings = slices.Clone(old.standings)
 	s.history = slices.Clip(old.history)
+	s.lobby = slices.Clip(old.lobby)
+	s.talkDue = slices.Clone(old.talkDue)
 	s.game = slices.Clone(old.game)
 	if old.current != nil {
 		rec, err := copyRecord(old.current.record)
@@ -473,6 +533,10 @@ const (
 	StepWaiting  StepKind = "waiting"   // the table waits for the person
 	StepHandOver StepKind = "hand-over" // a hand ended
 	StepStopped  StepKind = "stopped"   // the table is paused or finished
+	// StepIntroduced says a model seat was asked for its name and bio.
+	StepIntroduced StepKind = "introduced"
+	// StepTalked says a model seat was asked for a line between hands.
+	StepTalked StepKind = "talked"
 )
 
 // Step is what one Advance did.
@@ -497,6 +561,9 @@ func (t *Table) Advance(ctx context.Context, players Players) (Step, error) {
 	}
 	cur := t.s.current
 	if cur == nil {
+		if seat, purpose, ok := t.dueBetweenHands(); ok {
+			return t.askBetweenHands(ctx, players, seat, purpose) // unlocks
+		}
 		defer t.mu.Unlock()
 		return t.betweenHands(ctx)
 	}
@@ -523,8 +590,9 @@ func (t *Table) Advance(ctx context.Context, players Players) (Step, error) {
 	if seat != nil {
 		seatCopy = *seat
 	}
-	dec := Decision{Hand: handNo, Turn: copyTurn(turn), View: cur.hand.View(Viewer{Seat: turn.Seat}),
-		Log: visible(cur.record.Entries, Viewer{Seat: turn.Seat})}
+	dec := t.s.decision(AskMove, turn.Seat)
+	dec.Hand, dec.Turn, dec.View = handNo, copyTurn(turn), cur.hand.View(Viewer{Seat: turn.Seat})
+	dec.Log = visible(cur.record.Entries, Viewer{Seat: turn.Seat})
 	limit := t.s.settings.TurnLimit
 	t.asking = true
 	t.mu.Unlock()
@@ -552,6 +620,129 @@ func (t *Table) Advance(ctx context.Context, players Players) (Step, error) {
 	return Step{Kind: StepMoved, Hand: handNo, Seat: turn.Seat, Status: t.s.status}, err
 }
 
+// dueBetweenHands returns the model seat to ask before the next hand is
+// dealt: first a seat that has not introduced itself, then a seat due a
+// line of talk. Nobody is asked while the table is stopping. The caller
+// holds the lock.
+func (t *Table) dueBetweenHands() (SeatID, Purpose, bool) {
+	s := t.s
+	if s.status != Playing || s.endAsked || s.pauseAsked || t.capReached() {
+		return NoSeat, "", false
+	}
+	for _, seat := range s.seats {
+		if seat.active() && seat.Kind == ModelSeat && !seat.Introduced {
+			return seat.ID, AskIntroduce, true
+		}
+	}
+	for _, id := range s.talkDue {
+		if seat := s.seat(id); seat != nil && seat.active() {
+			return id, AskTalk, true
+		}
+	}
+	if len(s.talkDue) > 0 {
+		// Every seat still due has left; the next step deals.
+		return NoSeat, "", false
+	}
+	return NoSeat, "", false
+}
+
+// askBetweenHands asks a model seat for its introduction or a line of
+// talk, with the seat's clock and no retry. A seat that does not answer
+// usably is not asked again for the same thing. It is called with the lock
+// held and releases it.
+func (t *Table) askBetweenHands(ctx context.Context, players Players, id SeatID, purpose Purpose) (Step, error) {
+	if players == nil {
+		t.mu.Unlock()
+		return Step{}, errors.New("a model seat is to be asked and no player port was given")
+	}
+	seat := *t.s.seat(id)
+	dec := t.s.decision(purpose, id)
+	if purpose == AskTalk && t.s.last != nil {
+		dec.Log = append(visible(t.s.last.record.Entries, Viewer{Seat: id}), dec.Log...)
+	}
+	limit := t.s.settings.TurnLimit
+	if limit <= 0 {
+		limit = DefaultTurnLimit
+	}
+	handNo := t.s.hands
+	t.asking = true
+	t.mu.Unlock()
+
+	onUsage := func(u map[string]float64) {
+		if len(u) == 0 {
+			return
+		}
+		t.mu.Lock()
+		t.usage.add(id, handNo+1, u)
+		t.mu.Unlock()
+	}
+	tctx, cancel := context.WithTimeout(ctx, limit)
+	a, err := decideWithin(tctx, players, seat, dec, onUsage)
+	cancel()
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.asking = false
+	if ctx.Err() != nil {
+		return Step{}, ctx.Err()
+	}
+	kind := StepIntroduced
+	if purpose == AskTalk {
+		kind = StepTalked
+	}
+	cerr := t.commit(ctx, func(s *state) error {
+		st := s.seat(id)
+		if st == nil {
+			return nil
+		}
+		if purpose == AskIntroduce {
+			st.Introduced = true
+			if err == nil {
+				if a.Name != "" {
+					st.Name = a.Name
+				}
+				if a.Bio != "" {
+					st.Bio = a.Bio
+				}
+				detail, _ := json.Marshal(map[string]string{"name": st.Name, "bio": st.Bio})
+				s.lobby = append(s.lobby, Event{Kind: "introduce", Seat: id, Audience: Everyone, Detail: detail})
+			}
+			return nil
+		}
+		s.talkDue = slices.DeleteFunc(s.talkDue, func(x SeatID) bool { return x == id })
+		if err == nil && a.Say != "" {
+			said, _ := json.Marshal(map[string]string{"text": a.Say})
+			s.lobby = append(s.lobby, Event{Kind: "say", Seat: id, Audience: Everyone, Detail: said})
+		}
+		return nil
+	})
+	return Step{Kind: kind, Hand: handNo, Seat: id, Status: t.s.status}, cerr
+}
+
+// decision fills in what every request to a seat holds: the seats with
+// their names and bios, the last few hands, and the talk between hands
+// the seat may see.
+func (s *state) decision(purpose Purpose, seat SeatID) Decision {
+	d := Decision{Purpose: purpose, Hand: s.hands}
+	for _, st := range s.seats {
+		d.Seats = append(d.Seats, SeatInfo{ID: st.ID, Kind: st.Kind, Name: st.Name, Bio: st.Bio, Left: st.Left})
+		if st.active() {
+			d.Players++
+		}
+	}
+	from := max(0, len(s.history)-recentHands)
+	for _, rec := range s.history[from:] {
+		d.Recent = append(d.Recent, HandSummary{Number: rec.Number, Summary: slices.Clone(rec.Summary)})
+	}
+	for i, e := range s.lobby {
+		if e.Audience.Sees(Viewer{Seat: seat}) {
+			d.Log = append(d.Log, Entry{Hand: s.hands + 1, Seq: i + 1, Event: e})
+		}
+	}
+	d.Log = copyEntries(d.Log)
+	return d
+}
+
 // betweenHands deals the next hand, or stops when play should stop. The
 // caller holds the lock.
 func (t *Table) betweenHands(ctx context.Context) (Step, error) {
@@ -561,6 +752,7 @@ func (t *Table) betweenHands(ctx context.Context) (Step, error) {
 	kind := StepDealt
 	err := t.commit(ctx, func(s *state) error {
 		if s.stopBetweenHands(t.capReached()) {
+			s.talkDue = nil
 			kind = StepStopped
 			return nil
 		}
@@ -669,6 +861,10 @@ func askModel(ctx context.Context, players Players, seat Seat, exists bool, dec 
 		if ctx.Err() != nil {
 			return askOutcome{err: ctx.Err()}
 		}
+		if errors.Is(err, ErrUnplayable) {
+			dec.Retry = bounded(err.Error())
+			continue
+		}
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
 				return askOutcome{fallback: true, public: reasonLate, detail: "no answer within " + limit.String()}
@@ -770,7 +966,7 @@ func (s *state) startHand(rules Rules, seeds io.Reader) error {
 	if err != nil {
 		return err
 	}
-	rec := &HandRecord{Number: len(s.history) + 1, Seed: seed, GameBefore: s.game, Seats: s.activeSeats()}
+	rec := &HandRecord{Number: s.hands + 1, Seed: seed, GameBefore: s.game, Seats: s.activeSeats()}
 	for _, id := range rec.Seats {
 		if s.seat(id).Kind == PersonSeat {
 			rec.PersonSeated = true
@@ -780,9 +976,13 @@ func (s *state) startHand(rules Rules, seeds io.Reader) error {
 	if err != nil {
 		return err
 	}
+	// Talk between hands opens the new hand's log.
+	addEntries(rec, s.lobby...)
 	addEntries(rec, events...)
 	rec.DealEntries = len(rec.Entries)
 	s.current = &liveHand{hand: hand, record: rec}
+	s.hands = rec.Number
+	s.lobby, s.talkDue = nil, nil
 	return nil
 }
 
@@ -803,6 +1003,9 @@ func (s *state) endHand() {
 	s.game = res.Game
 	s.standings = res.Standings
 	s.history = append(s.history, *rec)
+	if n := len(s.history); n > HistoryKept {
+		s.history = slices.Clone(s.history[n-HistoryKept:])
+	}
 	s.last, s.current = cur, nil
 	for _, seat := range s.seats {
 		if seat.Leaving {
@@ -811,6 +1014,13 @@ func (s *state) endHand() {
 	}
 	if res.Over || s.endAsked {
 		s.status = Finished
+	}
+	if s.settings.TalkBetweenHands && s.status != Finished {
+		for _, seat := range s.seats {
+			if seat.active() && seat.Kind == ModelSeat {
+				s.talkDue = append(s.talkDue, seat.ID)
+			}
+		}
 	}
 }
 

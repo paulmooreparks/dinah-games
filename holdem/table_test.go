@@ -365,9 +365,8 @@ func TestClosingTheWindowCancelsTheMoveAndTheTableResumesMidHand(t *testing.T) {
 func TestUsageReportedAfterCancellationIsKept(t *testing.T) {
 	tb, players, data := newTable(t, 2, engine.Settings{}, false)
 	tb.Play(bg)
-	if _, err := tb.Advance(bg, players); err != nil { // the deal
-		t.Fatal(err)
-	}
+	enginetest.Deal(t, tb, players)
+	before := tb.Usage().Game["tokens"]
 	ctx, cancel := context.WithCancel(bg)
 	thinking, reported := make(chan struct{}), make(chan struct{})
 	late := enginetest.PlayersFunc(func(ctx context.Context, seat engine.Seat, d engine.Decision) (engine.Answer, error) {
@@ -383,7 +382,7 @@ func TestUsageReportedAfterCancellationIsKept(t *testing.T) {
 	}
 	<-reported
 	deadline := time.Now().Add(2 * time.Second)
-	for tb.Usage().Game["tokens"] != 7 {
+	for tb.Usage().Game["tokens"] != before+7 {
 		if time.Now().After(deadline) {
 			t.Fatalf("the late usage never reached the table: %v", tb.Usage().Game)
 		}
@@ -396,7 +395,7 @@ func TestUsageReportedAfterCancellationIsKept(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := re.Usage().Game["tokens"]; got < 7 {
+	if got := re.Usage().Game["tokens"]; got < before+7 {
 		t.Fatalf("the next step did not save the late usage: %v", got)
 	}
 }
@@ -449,11 +448,9 @@ func TestAPersonSeatHasNoClockAndCannotMakeAnIllegalMove(t *testing.T) {
 }
 
 func TestOneMoveAtATimeAndPauseIsNotHeldUpByAThinkingModel(t *testing.T) {
-	tb, _, _ := newTable(t, 2, engine.Settings{}, false)
+	tb, players, _ := newTable(t, 2, engine.Settings{}, false)
 	tb.Play(bg)
-	if _, err := tb.Advance(bg, nil); err != nil { // the deal asks no one
-		t.Fatal(err)
-	}
+	enginetest.Deal(t, tb, players)
 	thinking, release := make(chan struct{}), make(chan struct{})
 	slow := enginetest.PlayersFunc(func(ctx context.Context, seat engine.Seat, d engine.Decision) (engine.Answer, error) {
 		close(thinking)
@@ -521,11 +518,11 @@ func TestAWatcherSeesEveryHandOnlyWhenNoPersonIsSeated(t *testing.T) {
 	data := enginetest.NewMemData()
 	tb, _ := engine.NewTable(bg, data, "t1", testRules, engine.Settings{}, enginetest.SeedSource(4))
 	tb.AddSeat(bg, engine.SeatSpec{Kind: engine.PersonSeat, Name: "Person"})
-	tb.AddSeat(bg, engine.SeatSpec{Kind: engine.ModelSeat, Name: "Bot"})
+	bot, _ := tb.AddSeat(bg, engine.SeatSpec{Kind: engine.ModelSeat, Name: "Bot"})
+	players := enginetest.NewStandIns()
+	players.Add(bot, 4, false)
 	tb.Play(bg)
-	if _, err := tb.Advance(bg, nil); err != nil {
-		t.Fatal(err)
-	}
+	enginetest.Deal(t, tb, players)
 	h, _ := current(t, data)
 	var holes []string
 	for _, p := range h.players {
@@ -576,6 +573,9 @@ func TestReplayShowsEachViewerWhatItSawAtTheTime(t *testing.T) {
 	enginetest.Drive(t, tb, players, func(st engine.Step) bool {
 		for _, v := range []engine.SeatID{1, 2, 3} {
 			hv := handView(t, tb, engine.Viewer{Seat: v})
+			if hv == "" {
+				continue // no hand has been dealt yet
+			}
 			if l := live[v]; len(l) == 0 || l[len(l)-1] != hv {
 				live[v] = append(live[v], hv)
 			}
@@ -612,7 +612,8 @@ func TestPauseAndTheUsageCapWaitForTheHandToEnd(t *testing.T) {
 		paused   bool
 	}{
 		{"pause asked mid-hand", engine.Settings{}, true, true},
-		{"usage cap reached", engine.Settings{UsageCapUnit: "tokens", UsageCap: 100}, false, true},
+		// The three introductions cost 300, so the cap is reached in the first hand.
+		{"usage cap reached", engine.Settings{UsageCapUnit: "tokens", UsageCap: 350}, false, true},
 		{"no usage cap by default", engine.Settings{}, false, false},
 	}
 	for _, c := range cases {
@@ -799,5 +800,159 @@ func TestWhatTheTableReturnsIsACopy(t *testing.T) {
 	}
 	if _, err := tb.Replay(1, engine.Viewer{Seat: 1}); err != nil {
 		t.Fatalf("the replay broke: %v", err)
+	}
+}
+
+func TestEachModelSeatIntroducesItselfOnceBeforeItsFirstHand(t *testing.T) {
+	tb, players, _ := newTable(t, 3, engine.Settings{}, false)
+	tb.Play(bg)
+	var introduced []engine.SeatID
+	enginetest.Drive(t, tb, players, func(st engine.Step) bool {
+		if st.Kind == engine.StepIntroduced {
+			if len(tb.History()) > 0 {
+				t.Fatal("a seat introduced itself after play began")
+			}
+			introduced = append(introduced, st.Seat)
+		}
+		return len(tb.History()) == 2
+	}, nil)
+	if fmt.Sprint(introduced) != "[1 2 3]" {
+		t.Fatalf("introductions %v", introduced)
+	}
+	for _, id := range introduced {
+		s := tb.Seat(id)
+		if s.Name != fmt.Sprintf("Stand-in %d", id) || s.Bio == "" || !s.Introduced {
+			t.Fatalf("seat %d plays as %+v", id, s)
+		}
+	}
+	// The introductions open the first hand's log, for everyone to read,
+	// and the seats' bios go into every request.
+	found := 0
+	for _, e := range tb.History()[0].Entries {
+		if e.Kind == "introduce" && e.Audience.Everyone {
+			found++
+		}
+	}
+	if found != 3 {
+		t.Fatalf("%d introductions in the first hand's log", found)
+	}
+	d := players.Seat(1).Seen[0]
+	if len(d.Seats) != 3 || d.Seats[1].Bio == "" || d.Players != 3 {
+		t.Fatalf("the request lacks the seats' bios: %+v", d.Seats)
+	}
+}
+
+func TestAModelThatDeclinesToIntroduceItselfIsNotAskedAgain(t *testing.T) {
+	tb, _, _ := newTable(t, 2, engine.Settings{}, false)
+	asked := 0
+	players := enginetest.PlayersFunc(func(ctx context.Context, seat engine.Seat, d engine.Decision) (engine.Answer, error) {
+		if d.Purpose == engine.AskIntroduce {
+			asked++
+			return engine.Answer{}, fmt.Errorf("%w: no name", engine.ErrUnplayable)
+		}
+		return engine.Answer{Move: foldOrCheck(d.Turn)}, nil
+	})
+	tb.Play(bg)
+	enginetest.Drive(t, tb, players, func(engine.Step) bool { return len(tb.History()) == 2 }, nil)
+	if asked != 2 || tb.Seat(1).Name != "P1" {
+		t.Fatalf("asked %d times; seat 1 plays as %q", asked, tb.Seat(1).Name)
+	}
+}
+
+func TestTalkBetweenHandsIsOffByDefault(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		tb, players, _ := newTable(t, 3, engine.Settings{TalkBetweenHands: on}, false)
+		tb.Play(bg)
+		talked := 0
+		enginetest.Drive(t, tb, players, func(st engine.Step) bool {
+			if st.Kind == engine.StepTalked {
+				talked++
+			}
+			return len(tb.History()) == 3
+		}, nil)
+		if !on {
+			if talked != 0 {
+				t.Fatalf("seats talked %d times with talk off", talked)
+			}
+			continue
+		}
+		// After hands 1 and 2, each of the three seats is asked once.
+		if talked != 6 {
+			t.Fatalf("seats talked %d times after two hands", talked)
+		}
+		said := 0
+		for _, e := range tb.History()[1].Entries {
+			if e.Kind == "say" && e.Audience.Everyone && strings.Contains(string(e.Detail), "good hand") {
+				said++
+			}
+		}
+		if said != 3 {
+			t.Fatalf("hand 2's log opens with %d lines of talk", said)
+		}
+		heard := false
+		for _, d := range players.Seat(1).Seen {
+			for _, e := range d.Log {
+				if e.Kind == "say" && e.Seat == 2 && strings.Contains(string(e.Detail), "good hand") {
+					heard = true
+				}
+			}
+		}
+		if !heard {
+			t.Fatal("the talk between hands did not reach the other seats")
+		}
+	}
+}
+
+// TestEveryChangeIsRefusedWhenItsSaveFails covers each call that changes a
+// table, so that each refuses its change when the save fails.
+func TestEveryChangeIsRefusedWhenItsSaveFails(t *testing.T) {
+	data := enginetest.NewMemData()
+	tb, _ := engine.NewTable(bg, data, "t1", testRules, engine.Settings{}, enginetest.SeedSource(3))
+	me, _ := tb.AddSeat(bg, engine.SeatSpec{Kind: engine.PersonSeat, Name: "Person"})
+	bot, _ := tb.AddSeat(bg, engine.SeatSpec{Kind: engine.ModelSeat, Name: "Bot"})
+	players := enginetest.NewStandIns()
+	players.Add(bot, 3, false)
+	failing := func(what string, fn func() error) {
+		t.Helper()
+		before := withoutUsage(t, string(tb.View(watcher)))
+		data.SetFailSaves(true)
+		err := fn()
+		data.SetFailSaves(false)
+		if !errors.Is(err, enginetest.ErrSaveFailed) {
+			t.Fatalf("%s with a failing save returned %v", what, err)
+		}
+		if after := withoutUsage(t, string(tb.View(watcher))); after != before {
+			t.Fatalf("%s changed the table although its save failed", what)
+		}
+	}
+	failing("Play", func() error { return tb.Play(bg) })
+	if err := tb.Play(bg); err != nil {
+		t.Fatal(err)
+	}
+	enginetest.Deal(t, tb, players)
+	failing("Leave", func() error { return tb.Leave(bg, bot, true) })
+	failing("End", func() error { return tb.End(bg, true) })
+	failing("Pause", func() error { return tb.Pause(bg, true) })
+	failing("AddSeat", func() error { _, err := tb.AddSeat(bg, engine.SeatSpec{Kind: engine.ModelSeat, Name: "X"}); return err })
+	advanced, moved := false, false
+	for !advanced || !moved {
+		if turn, ok := tb.Turn(me); ok {
+			failing("Move", func() error { return tb.Move(bg, me, foldOrCheck(turn), "") })
+			if err := tb.Move(bg, me, foldOrCheck(turn), ""); err != nil {
+				t.Fatal(err)
+			}
+			moved = true
+			continue
+		}
+		// The next step moves for the model or deals or ends a hand, and
+		// each of those saves.
+		failing("Advance", func() error {
+			_, err := tb.Advance(bg, players)
+			return err
+		})
+		advanced = true
+		if _, err := tb.Advance(bg, players); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

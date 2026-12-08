@@ -89,8 +89,9 @@ type StandIn struct {
 	Aggressive bool
 	Usage      float64
 	Script     func(ctx context.Context, d engine.Decision, call int) (engine.Answer, error)
-	Calls      int
-	Seen       []engine.Decision
+	Calls      int               // every call, introductions and talk included
+	Talks      int               // calls for talk between hands
+	Seen       []engine.Decision // the move decisions asked
 }
 
 // StandIns is a player port with one stand-in per seat.
@@ -137,6 +138,18 @@ func (p *StandIns) Decide(ctx context.Context, seat engine.Seat, d engine.Decisi
 	}
 	s.Calls++
 	call := s.Calls
+	usage := map[string]float64{"tokens": s.Usage}
+	switch d.Purpose {
+	case engine.AskIntroduce:
+		// Introductions and talk between hands never reach Script or Seen,
+		// which are about moves.
+		p.mu.Unlock()
+		return engine.Answer{Name: fmt.Sprintf("Stand-in %d", seat.ID), Bio: "I play by the numbers.", Usage: usage}, nil
+	case engine.AskTalk:
+		s.Talks++
+		p.mu.Unlock()
+		return engine.Answer{Say: fmt.Sprintf("good hand, seat %d", seat.ID), Usage: usage}, nil
+	}
 	s.Seen = append(s.Seen, d)
 	script := s.Script
 	p.mu.Unlock()
@@ -214,4 +227,24 @@ func Drive(t testing.TB, tb *engine.Table, players engine.Players, each func(eng
 		}
 	}
 	t.Fatal("the table never stopped")
+}
+
+// Deal calls Advance until a hand is dealt, after any introductions and
+// talk between hands, and fails the test if the table stops first.
+func Deal(t testing.TB, tb *engine.Table, players engine.Players) engine.Step {
+	t.Helper()
+	for guard := 0; guard < 100; guard++ {
+		st, err := tb.Advance(context.Background(), players)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch st.Kind {
+		case engine.StepDealt:
+			return st
+		case engine.StepStopped:
+			t.Fatalf("the table stopped before dealing: %+v", st)
+		}
+	}
+	t.Fatal("no hand was dealt")
+	return engine.Step{}
 }
