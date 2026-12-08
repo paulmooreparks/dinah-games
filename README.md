@@ -15,14 +15,17 @@ The engine is game-neutral, and each game is a package of rules on top of it (Ta
 | `engine` | The table, the interfaces a game implements, seeds, the tagged log and replay |
 | `engine/enginetest` | Stand-in players and storage for testing a game at the table |
 | `engine/modelseat` | The model seat: a request for the model, and its JSON answer read back as a move |
-| `backend` | The backend every game's extension shares, over Dinah's host services |
+| `backend` | The backend every game's extension shares: the actions, the manifest, and the ports over Dinah's host services |
+| `backend/backendtest` | A stand-in for Dinah's host services, for testing a game's extension |
 | `cards` | Playing cards and a deck shuffled from a seed |
 | `holdem` | No-Limit Texas Hold 'Em's rules, its hand evaluator and how it describes a hand to a model |
-| `holdem/extension` | The Hold 'Em extension's manifest and game settings |
+| `holdem/extension` | The Hold 'Em extension's identity and game settings |
 | `holdem/cmd/dinah-holdem` | The Hold 'Em extension's backend program |
-| `spades` | Partnership Spades for four players, as Pagat.com describes the standard game |
+| `spades` | Partnership Spades for four players, as Pagat.com describes the standard game, and how it describes a hand to a model |
+| `spades/extension` | The Spades extension's identity |
+| `spades/cmd/dinah-spades` | The Spades extension's backend program |
 
-*Note.* The manifest is a draft until the extension SDK release that adds the models.ask and data.private permissions. The extension's pages are not yet built. Spades has its rules only so far, with no extension yet.
+*Note.* The manifests are drafts until the extension SDK release that adds the models.ask and data.private permissions. The extensions' pages are not yet built.
 
 The design, and the reasons for it, are in [docs/design.md](docs/design.md).
 

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/paulmooreparks/dinah-games/cards"
 	"github.com/paulmooreparks/dinah-games/engine"
 	"github.com/paulmooreparks/dinah-games/engine/enginetest"
+	"github.com/paulmooreparks/dinah-games/engine/modelseat"
 )
 
 var four = []engine.SeatID{1, 2, 3, 4}
@@ -899,5 +901,90 @@ func TestTheScoreBoundsCoverEveryCase(t *testing.T) {
 		if hi > rise || -lo > fall {
 			t.Fatalf("%+v: a hand moves a score from %d to %d, outside the bounds of +%d and -%d", sc, lo, hi, rise, fall)
 		}
+	}
+}
+
+// fakeModels answers for every model seat with a bid of three or the first
+// card it may play, reading only its request, and checks each request
+// against the hands as they stand: it must hold the seat's own hand and no
+// card another player still holds, its partner's included. It runs on the
+// engine's goroutine, so it records a failure and answers with an error,
+// which the table turns into a fallback, rather than stopping the test.
+type fakeModels struct {
+	data     *enginetest.MemData
+	requests int
+	failures []string
+}
+
+var cardWord = regexp.MustCompile(`\b[2-9TJQKA][shdc]\b`)
+
+func (f *fakeModels) fail(format string, args ...any) (modelseat.Response, error) {
+	f.failures = append(f.failures, fmt.Sprintf(format, args...))
+	return modelseat.Response{}, errors.New("the request failed a check")
+}
+
+func (f *fakeModels) Ask(_ context.Context, r modelseat.Request) (modelseat.Response, error) {
+	f.requests++
+	var seat engine.SeatID
+	fmt.Sscanf(r.Model, "model-%d", &seat)
+	if strings.Contains(r.Input, "introduce yourself") {
+		return modelseat.Response{Text: fmt.Sprintf(`{"name": "Model %d", "bio": "I am BIO%d and I count trumps."}`, seat, seat)}, nil
+	}
+	raw, err := f.data.Load(context.Background(), engine.TableKey("sp"))
+	if err != nil {
+		return f.fail("loading the table: %v", err)
+	}
+	var saved struct{ Current *engine.HandRecord }
+	json.Unmarshal(raw, &saved)
+	hd, err := engine.Rebuild(Rules{}, saved.Current, nil)
+	if err != nil {
+		return f.fail("rebuilding the hand: %v", err)
+	}
+	h := hd.(*hand)
+	me := h.pos(seat)
+	if !strings.Contains(r.Input, "Your cards: "+strings.Join(cards.Strings(h.hands[me]), " ")) {
+		return f.fail("seat %d was not told its own hand", seat)
+	}
+	// Every other player's bio reaches this one.
+	for _, s := range h.game.Seats {
+		if s != seat && !strings.Contains(r.Input, fmt.Sprintf("I am BIO%d and I count trumps.", s)) {
+			return f.fail("seat %d was not told seat %d's bio", seat, s)
+		}
+	}
+	words := cardWord.FindAllString(r.Input, -1)
+	for p := 0; p < 4; p++ {
+		if p == me {
+			continue
+		}
+		for _, c := range h.hands[p] {
+			if slices.Contains(words, c.String()) {
+				return f.fail("seat %d's request holds %s, which position %d still holds (its partner is position %d)", seat, c, p, (me+2)%4)
+			}
+		}
+	}
+	if strings.Contains(r.Input, "- nil") {
+		return modelseat.Response{Text: `{"move": "bid", "amount": 3}`}, nil
+	}
+	k := strings.Index(r.Input, "- play ")
+	return modelseat.Response{Text: `{"move": "play", "value": "` + r.Input[k+7:k+9] + `"}`}, nil
+}
+
+func TestAModelSeatIsToldItsOwnHandAndNoOtherItsPartnersIncluded(t *testing.T) {
+	data := enginetest.NewMemData()
+	tb, err := engine.NewTable(context.Background(), data, "sp", Rules{}, engine.Settings{}, enginetest.SeedSource(12))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 4; i++ {
+		tb.AddSeat(context.Background(), engine.SeatSpec{Kind: engine.ModelSeat, Provider: "prov", Model: fmt.Sprintf("model-%d", i), Name: fmt.Sprintf("model-%d", i)})
+	}
+	models := &fakeModels{data: data}
+	tb.Play(context.Background())
+	enginetest.Drive(t, tb, modelseat.Player{Asker: models, Rules: Rules{}}, func(engine.Step) bool { return tb.Finished() == 3 }, nil)
+	if len(models.failures) > 0 {
+		t.Fatalf("%d requests failed; the first: %s", len(models.failures), models.failures[0])
+	}
+	if models.requests < 3*(4+52) {
+		t.Fatalf("only %d requests in three hands", models.requests)
 	}
 }
