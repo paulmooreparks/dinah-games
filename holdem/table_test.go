@@ -1003,29 +1003,3 @@ func reopen(t *testing.T, data engine.Data) *engine.Table {
 	}
 	return re
 }
-
-// TestATableTooLargeForItsStoreLeavesOutWhatIsKeptElsewhere gives the table
-// a data port whose limit is below the table's full size, and checks that
-// play goes on.
-func TestATableTooLargeForItsStoreLeavesOutWhatIsKeptElsewhere(t *testing.T) {
-	mem := enginetest.NewMemData()
-	data := enginetest.LimitedData{MemData: mem}
-	tb, err := engine.NewTable(bg, data, "t1", testRules, engine.Settings{}, enginetest.SeedSource(8))
-	if err != nil {
-		t.Fatal(err)
-	}
-	players := enginetest.NewStandIns()
-	for i := 0; i < 4; i++ {
-		id, _ := tb.AddSeat(bg, engine.SeatSpec{Kind: engine.ModelSeat, Name: fmt.Sprintf("P%d", i+1)})
-		players.Add(id, uint64(i+20), false)
-	}
-	tb.Play(bg)
-	mem.Max = 1 << 20
-	enginetest.Drive(t, tb, players, func(engine.Step) bool { return tb.Finished() == 3 }, nil)
-	raw, _ := mem.Load(bg, "t1")
-	mem.Max = len(raw) - 100 // the table as it stands no longer fits
-	enginetest.Drive(t, tb, players, func(engine.Step) bool { return tb.Finished() == 6 }, nil)
-	if rec, err := tb.HandRecord(bg, 6); err != nil || rec.Number != 6 {
-		t.Fatalf("the last hand read as %v", err)
-	}
-}

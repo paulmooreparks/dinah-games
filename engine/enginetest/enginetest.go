@@ -23,15 +23,12 @@ type MemData struct {
 	m         map[string][]byte
 	Saves     int
 	FailSaves bool
-	// Max, when above zero, is the largest document the port takes. A
-	// table then trims its history to fit, and a save over it fails.
+	// Max, when above zero, is the largest document the port takes.
 	Max int
+	// Fail, when set, is asked before every save and delete, and the
+	// operation fails with its error when it returns one.
+	Fail func(op, key string) error
 }
-
-// LimitedData is a MemData that tells the table its limit.
-type LimitedData struct{ *MemData }
-
-func (d LimitedData) Limit() int { return d.Max }
 
 // NewMemData returns an empty data port.
 func NewMemData() *MemData { return &MemData{m: map[string][]byte{}} }
@@ -55,6 +52,11 @@ func (d *MemData) Save(ctx context.Context, key string, data []byte) error {
 	if d.FailSaves {
 		return ErrSaveFailed
 	}
+	if d.Fail != nil {
+		if err := d.Fail("save", key); err != nil {
+			return err
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -75,9 +77,9 @@ func (d *MemData) SetFailSaves(on bool) {
 
 // Current returns the record of the hand in progress in a saved table, or
 // nil when no hand is in progress.
-func (d *MemData) Current(t testing.TB, key string) *engine.HandRecord {
+func (d *MemData) Current(t testing.TB, id string) *engine.HandRecord {
 	t.Helper()
-	raw, err := d.Load(context.Background(), key)
+	raw, err := d.Load(context.Background(), engine.TableKey(id))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,6 +266,11 @@ func Deal(t testing.TB, tb *engine.Table, players engine.Players) engine.Step {
 func (d *MemData) Delete(_ context.Context, key string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.Fail != nil {
+		if err := d.Fail("delete", key); err != nil {
+			return err
+		}
+	}
 	delete(d.m, key)
 	return nil
 }
@@ -287,5 +294,17 @@ func History(t testing.TB, tb *engine.Table) []engine.HandRecord {
 		}
 		out = append(out, rec)
 	}
+	return out
+}
+
+// Names returns the names of the documents the port holds.
+func (d *MemData) Names() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]string, 0, len(d.m))
+	for k := range d.m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
 	return out
 }

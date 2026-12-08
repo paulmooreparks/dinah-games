@@ -110,7 +110,7 @@ func (t *Table) HandRecord(ctx context.Context, number int) (HandRecord, error) 
 		}
 		rec = *c
 	} else {
-		raw, err := t.data.Load(ctx, HandKey(t.key, number))
+		raw, err := t.data.Load(ctx, HandKey(t.id, number))
 		if errors.Is(err, ErrNoTable) {
 			return HandRecord{}, fmt.Errorf("hand %d: %w", number, ErrPruned)
 		}
@@ -121,7 +121,13 @@ func (t *Table) HandRecord(ctx context.Context, number int) (HandRecord, error) 
 			return HandRecord{}, fmt.Errorf("reading hand %d: %w", number, err)
 		}
 	}
-	rec.Usage = usage
+	if _, err := Rebuild(t.rules, &rec, nil); err != nil {
+		return HandRecord{}, err
+	}
+	if len(usage) > 0 {
+		// Usage still counted for this hand, while the table holds it.
+		rec.Usage = usage
+	}
 	return rec, nil
 }
 
@@ -242,29 +248,61 @@ func (t *Table) Replay(ctx context.Context, number int, v Viewer) ([]ReplayStep,
 	return steps, err
 }
 
-// Rebuild deals a recorded hand again from its seed and plays its moves,
-// calling step, when it is not nil, after the deal and after each move
-// with the length of the log at that point.
+// Rebuild deals a recorded hand again from its seed and plays its moves.
+// It works out the hand's log, the record's Entries, from the rules'
+// events and the table's notes, and calls step, when it is not nil, after
+// the deal and after each move with the length of the log at that point.
 func Rebuild(rules Rules, rec *HandRecord, step func(h Hand, entries int)) (Hand, error) {
-	hand, _, err := rules.Deal(rec.GameBefore, rec.Seats, rec.Seed)
+	hand, dealt, err := rules.Deal(rec.GameBefore, rec.Seats, rec.Seed)
 	if err != nil {
 		return nil, err
 	}
+	notes := map[int][]Event{}
+	for _, n := range rec.Notes {
+		notes[n.At] = append(notes[n.At], n.Event)
+	}
+	rec.Entries = nil
+	addEntries(rec, notes[-1]...)
+	addEntries(rec, dealt...)
+	rec.DealEntries = len(rec.Entries)
 	if step != nil {
 		step(hand, rec.DealEntries)
 	}
-	for i, m := range rec.Moves {
+	for i := range rec.Moves {
+		m := &rec.Moves[i]
 		turns := hand.Turns()
 		k := slices.IndexFunc(turns, func(t Turn) bool { return t.Seat == m.Seat && t.Hand == m.Hand })
 		if k < 0 {
 			return nil, fmt.Errorf("hand %d, move %d: seat %d was not to act", rec.Number, i+1, m.Seat)
 		}
-		if _, err := hand.Apply(turns[k], m.Move); err != nil {
+		events, err := hand.Apply(turns[k], m.Move)
+		if err != nil {
 			return nil, fmt.Errorf("hand %d, move %d: %w", rec.Number, i+1, err)
 		}
+		m.Say = ""
+		for _, e := range notes[i] {
+			if e.Kind == "say" && e.Seat == m.Seat {
+				var said struct{ Text string }
+				_ = json.Unmarshal(e.Detail, &said)
+				m.Say = said.Text
+			}
+		}
+		addEntries(rec, notes[i]...)
+		addEntries(rec, events...)
+		m.Entries = len(rec.Entries)
 		if step != nil {
 			step(hand, m.Entries)
 		}
 	}
+	addEntries(rec, notes[len(rec.Moves)]...)
 	return hand, nil
+}
+
+// Info returns what Peek would read from the table's saved document, from
+// the table as it stands.
+func (t *Table) Info() TableInfo {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	s := t.s
+	return TableInfo{Meta: slices.Clone(s.meta), First: s.first, Finished: s.finished(), Hands: s.hands, Played: s.played}
 }

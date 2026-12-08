@@ -11,6 +11,11 @@ import (
 	"github.com/paulmooreparks/dinah-games/engine"
 )
 
+// MaxBuyIn is the largest starting stack, in big blinds. Every raise or
+// call puts at least a big blind into the pot, save a few all-ins, so it
+// bounds the moves in a hand, and with them the size of a saved table.
+const MaxBuyIn = 100
+
 // Rules is No-Limit Texas Hold 'Em for two to six seats.
 type Rules struct {
 	SmallBlind    int
@@ -37,8 +42,8 @@ func (Rules) Prompt() string {
 // Deal starts a hand. A seat new to the game sits down with the starting
 // stack, and a seat with no chips is not dealt in.
 func (r Rules) Deal(game json.RawMessage, seats []engine.SeatID, seed engine.Seed) (engine.Hand, []engine.Event, error) {
-	if r.SmallBlind < 1 || r.BigBlind < r.SmallBlind || r.StartingStack < 1 {
-		return nil, nil, errors.New("the blinds or the starting stack are wrong")
+	if r.SmallBlind < 1 || r.BigBlind < r.SmallBlind || r.StartingStack < 1 || r.StartingStack > MaxBuyIn*r.BigBlind {
+		return nil, nil, fmt.Errorf("the blinds or the starting stack are wrong: a starting stack is at most %d big blinds", MaxBuyIn)
 	}
 	state := holdemGame{Stacks: map[engine.SeatID]int{}}
 	if len(game) > 0 {

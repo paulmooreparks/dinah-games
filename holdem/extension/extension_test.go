@@ -26,8 +26,12 @@ import (
 // Dinah's rules: a name of letters, digits, dots, hyphens and underscores,
 // and at most 1 MiB of JSON.
 type standInDinah struct {
-	mu     sync.Mutex
-	limit  int // documents kept at most, as Dinah's 1,000
+	mu    sync.Mutex
+	limit int // documents kept at most, as Dinah's 1,000
+	// fail, when set, is asked before each write and delete. It says
+	// whether the operation fails, and whether it takes effect first, as
+	// when a reply is lost after the host has done the work.
+	fail   func(op, name string) (fails, done bool)
 	docs   map[string][]byte
 	asks   []map[string]any
 	server *httptest.Server
@@ -102,6 +106,14 @@ func (d *standInDinah) serve(tool string, raw json.RawMessage) (any, error) {
 			}
 			slices.Sort(names)
 			return map[string]any{"names": names, "found": true}, nil
+		}
+		if d.fail != nil && (in.Op == "write" || in.Op == "delete") {
+			if fails, done := d.fail(in.Op, in.Name); fails {
+				if done {
+					d.applyLocked(in.Op, in.Name, in.Document)
+				}
+				return nil, fmt.Errorf("the %s of %s failed", in.Op, in.Name)
+			}
 		}
 		if !documentName.MatchString(in.Name) {
 			return nil, fmt.Errorf("a private document's name is letters, digits, dots, hyphens and underscores")
@@ -262,8 +274,8 @@ func TestAPersonPlaysThroughTheMoveAction(t *testing.T) {
 			t.Fatal("an illegal move was accepted")
 		}
 		kind := "fold"
-		for _, o := range turn["Options"].([]any) {
-			if o.(map[string]any)["Kind"] == "check" {
+		for _, o := range turn["options"].([]any) {
+			if o.(map[string]any)["kind"] == "check" {
 				kind = "check"
 			}
 		}
@@ -287,7 +299,7 @@ func TestALongGameKeepsEachHandInADocument(t *testing.T) {
 	dinah := newStandInDinah(t)
 	b := backend.New(Game, seeds())
 	seats := strings.TrimSuffix(strings.Repeat(`{"kind": "model", "provider": "prov", "model": "small"},`, 6), ",")
-	created := do(t, b, dinah, "new-table", `{"title": "Long", "settings": {"talkBetweenHands": true}, "game": {"startingStack": 100000}, "seats": [`+seats+`]}`)
+	created := do(t, b, dinah, "new-table", `{"title": "Long", "settings": {"talkBetweenHands": true}, "game": {"startingStack": 2000}, "seats": [`+seats+`]}`)
 	id := created["table"].(string)
 	hands := 0.0
 	for guard := 0; guard < 100000 && hands < 60; guard++ {
@@ -303,7 +315,7 @@ func TestALongGameKeepsEachHandInADocument(t *testing.T) {
 	table := len(dinah.docs["table-"+id])
 	largest := 0
 	for n := 1; n <= 60; n++ {
-		doc, ok := dinah.docs[engine.HandKey("table-"+id, n)]
+		doc, ok := dinah.docs[engine.HandKey(id, n)]
 		if !ok {
 			t.Fatalf("hand %d has no document", n)
 		}
@@ -343,15 +355,15 @@ func TestPruningDropsTheLeastRecentlyPlayedTablesOldestHandsFirst(t *testing.T) 
 	if n := len(dinah.docs); n > 30 {
 		t.Fatalf("the store holds %d documents", n)
 	}
-	for _, doc := range []string{"tables", "table-" + a, "table-" + c} {
+	for _, doc := range []string{"table-" + a, "table-" + c} {
 		if _, ok := dinah.docs[doc]; !ok {
 			t.Fatalf("%s was dropped", doc)
 		}
 	}
-	if _, ok := dinah.docs[engine.HandKey("table-"+a, 1)]; ok {
+	if _, ok := dinah.docs[engine.HandKey(a, 1)]; ok {
 		t.Fatal("table A, played least recently, kept its oldest hand")
 	}
-	if _, ok := dinah.docs[engine.HandKey("table-"+c, 25)]; !ok {
+	if _, ok := dinah.docs[engine.HandKey(c, 25)]; !ok {
 		t.Fatal("table B lost its newest hand")
 	}
 	// A hand that was dropped reads as pruned, and a kept one still reads.
@@ -361,5 +373,16 @@ func TestPruningDropsTheLeastRecentlyPlayedTablesOldestHandsFirst(t *testing.T) 
 	}
 	if rec, err := fresh.Hand(bg, dinah.host(), c, 25); err != nil || rec.Number != 25 {
 		t.Fatalf("reading a kept hand gave %+v, %v", rec.Number, err)
+	}
+}
+
+func (d *standInDinah) applyLocked(op, name string, doc json.RawMessage) {
+	switch op {
+	case "write":
+		if _, ok := d.docs[name]; ok || len(d.docs) < d.limit {
+			d.docs[name] = slices.Clone(doc)
+		}
+	case "delete":
+		delete(d.docs, name)
 	}
 }

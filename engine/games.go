@@ -75,18 +75,19 @@ type Hand interface {
 
 // Turn is one decision the table waits for.
 type Turn struct {
-	Seat    SeatID   // the seat that decides
-	Hand    SeatID   // the seat whose hand is played from; usually Seat
-	Options []Option // the only legal moves
+	Seat    SeatID   `json:"seat"`    // the seat that decides
+	Hand    SeatID   `json:"hand"`    // the seat whose hand is played from; usually Seat
+	Options []Option `json:"options"` // the only legal moves
 }
 
 // Option is one kind of legal move. When Max is above zero the option
 // takes an amount from Min to Max, both included. When Value is set, the
 // option is that card, bid or fixed amount.
 type Option struct {
-	Kind     string
-	Value    string
-	Min, Max int
+	Kind  string `json:"kind"`
+	Value string `json:"value,omitempty"`
+	Min   int    `json:"min,omitempty"`
+	Max   int    `json:"max,omitempty"`
 }
 
 // Ranged reports whether the option takes an amount.
@@ -95,9 +96,9 @@ func (o Option) Ranged() bool { return o.Max > 0 }
 // Move is a seat's answer to a turn. Value chooses among options of one
 // kind that have values, and Amount is the amount of a ranged option.
 type Move struct {
-	Kind   string
-	Value  string
-	Amount int
+	Kind   string `json:"kind"`
+	Value  string `json:"value,omitempty"`
+	Amount int    `json:"amount,omitempty"`
 }
 
 // Allows checks a move against the turn's options and gives the reason

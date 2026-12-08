@@ -97,11 +97,9 @@ func hostOf(ctx context.Context) (Caller, error) {
 type hostData struct{}
 
 // DocumentLimit is the largest private document Dinah keeps for an
-// extension, 1 MiB.
+// extension, 1 MiB. The games' limits keep a table well within it; see
+// docs/design.md.
 const DocumentLimit = 1 << 20
-
-// Limit lets a table trim its history to fit a document.
-func (hostData) Limit() int { return DocumentLimit }
 
 func (hostData) Load(ctx context.Context, key string) ([]byte, error) {
 	h, err := hostOf(ctx)

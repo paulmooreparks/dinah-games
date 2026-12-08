@@ -5,7 +5,6 @@ package extension
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 
 	sdk "github.com/paulmooreparks/dinah-extension-go"
@@ -51,8 +50,8 @@ func Rules(raw json.RawMessage) (engine.Rules, error) {
 			s.StartingStack = in.StartingStack
 		}
 	}
-	if s.SmallBlind < 1 || s.BigBlind < s.SmallBlind || s.StartingStack < s.BigBlind {
-		return nil, errors.New("the small blind must be at least 1, the big blind at least the small one, and the starting stack at least the big blind")
+	if s.SmallBlind < 1 || s.BigBlind < s.SmallBlind || s.StartingStack < s.BigBlind || s.StartingStack > holdem.MaxBuyIn*s.BigBlind {
+		return nil, fmt.Errorf("the small blind must be at least 1, the big blind at least the small one, and the starting stack from one to %d big blinds", holdem.MaxBuyIn)
 	}
 	return holdem.Rules{SmallBlind: s.SmallBlind, BigBlind: s.BigBlind, StartingStack: s.StartingStack}, nil
 }
