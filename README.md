@@ -24,6 +24,8 @@ The engine is game-neutral, and each game is a package of rules on top of it (Ta
 | `spades` | Partnership Spades for four players, as Pagat.com describes the standard game, and how it describes a hand to a model |
 | `spades/extension` | The Spades extension's identity |
 | `spades/cmd/dinah-spades` | The Spades extension's backend program |
+| `holdem/web`, `spades/web` | Each extension's pages, placeholders for now |
+| `tools` | The packaging script, and the program that writes and checks a package's inventory |
 
 *Note.* Both manifests declare the models.ask and data.private permissions, which the extension SDK accepts from v0.1.4. The extensions' pages are not yet built.
 
@@ -38,6 +40,34 @@ go vet ./...
 go test ./...
 go test -race ./...
 ```
+
+## Packaging
+
+The build script makes an unsigned package directory for each game, under `dist/dinah-holdem` and `dist/dinah-spades`. It needs PowerShell 7.
+
+```powershell
+pwsh tools/build.ps1
+```
+
+Each package holds amd64 backends for Windows, Linux and macOS, the game's pages, the licence files, and a manifest that lists every file with its SHA-256 hash. The script then checks the package as the extension SDK will. The manifest must pass the SDK's validation, its inventory must match the files exactly, every backend must be an amd64 program for its system, and a copy signed with a key made for the check alone, and thrown away after it, must pass the SDK's verification. Any fault stops the build. `-Game holdem` or `-Game spades` builds one game.
+
+The script stops before signing.
+
+## Signing a package
+
+Only the publisher signs a package, with a private key kept outside this repository. No signing key belongs in this repository, and no build or agent ever reads one. From the repository's root, after the build, run the following for each game, giving the path to your own key:
+
+```powershell
+go run github.com/paulmooreparks/dinah-extension-go/cmd/dinah-extension sign ./dist/dinah-holdem C:/private/publisher.private-key
+go run github.com/paulmooreparks/dinah-extension-go/cmd/dinah-extension verify ./dist/dinah-holdem
+go run github.com/paulmooreparks/dinah-extension-go/cmd/dinah-extension zip ./dist/dinah-holdem ./dist/dinah-holdem.zip
+
+go run github.com/paulmooreparks/dinah-extension-go/cmd/dinah-extension sign ./dist/dinah-spades C:/private/publisher.private-key
+go run github.com/paulmooreparks/dinah-extension-go/cmd/dinah-extension verify ./dist/dinah-spades
+go run github.com/paulmooreparks/dinah-extension-go/cmd/dinah-extension zip ./dist/dinah-spades ./dist/dinah-spades.zip
+```
+
+Signing adds the publisher's public key and the signature to the manifest and changes nothing else. Verify prints the extension's ID, version and publisher key fingerprint, and notes that the package installs only in a Dinah built with extension SDK 0.2.0 or later, because of the two permissions above. A zip is installed with `dinah ext install ./dist/dinah-holdem.zip`. Native extensions run under your account, so inspect the publisher key and the requested permissions before installing.
 
 ## Playing costs usage
 
