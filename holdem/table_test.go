@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -990,4 +991,42 @@ func reopen(t *testing.T, data engine.Data) *engine.Table {
 		t.Fatal(err)
 	}
 	return re
+}
+
+// TestACallIsStoredAsACall sends a call with a value and an amount, as a
+// window or model might, and checks that the hand stores only the call and
+// replays the same after the table is opened again.
+func TestACallIsStoredAsACall(t *testing.T) {
+	data := enginetest.NewMemData()
+	tb, _ := engine.NewTable(bg, data, "t1", testRules, engine.Settings{}, enginetest.SeedSource(2))
+	me, _ := tb.AddSeat(bg, engine.SeatSpec{Kind: engine.PersonSeat, Name: "Person"})
+	bot, _ := tb.AddSeat(bg, engine.SeatSpec{Kind: engine.ModelSeat, Name: "Bot"})
+	players := enginetest.NewStandIns()
+	players.Add(bot, 3, false)
+	tb.Play(bg)
+	enginetest.Deal(t, tb, players)
+	turn, ok := tb.Turn(me)
+	if !ok {
+		t.Fatal("the person, on the button heads up, should act first")
+	}
+	var call engine.Option
+	for _, o := range turn.Options {
+		if o.Kind == "call" {
+			call = o
+		}
+	}
+	amount, _ := strconv.Atoi(call.Value)
+	if err := tb.Move(bg, me, engine.Move{Kind: "call", Value: call.Value, Amount: amount + 1}, ""); err == nil {
+		t.Fatal("a call with the wrong amount was accepted")
+	}
+	if err := tb.Move(bg, me, engine.Move{Kind: "call", Value: call.Value, Amount: amount}, ""); err != nil {
+		t.Fatal(err)
+	}
+	rec := data.Current(t, "t1")
+	if got := rec.Moves[len(rec.Moves)-1].Move; got != (engine.Move{Kind: "call"}) {
+		t.Fatalf("the call is stored as %+v", got)
+	}
+	if a, b := string(tb.View(watcher)), string(reopen(t, data).View(watcher)); a != b {
+		t.Fatal("the stored call replays differently")
+	}
 }

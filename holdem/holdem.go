@@ -74,13 +74,9 @@ func (r Rules) Deal(game json.RawMessage, seats []engine.SeatID, seed engine.See
 		if state.Stacks == nil {
 			state.Stacks = map[engine.SeatID]int{}
 		}
-		// The carried stacks come from a saved document; no stack can be
-		// more than all the chips the table's seats could have brought.
-		for _, c := range state.Stacks {
-			if c < 0 || c > engine.MaxSeatsEver*r.StartingStack {
-				return nil, nil, fmt.Errorf("reading the game: a stack of %d is out of range", c)
-			}
-		}
+	}
+	if err := r.checkChips(state, seats); err != nil {
+		return nil, nil, err
 	}
 	var players []seatChips
 	for _, s := range seats {
@@ -110,6 +106,49 @@ func (r Rules) Deal(game json.RawMessage, seats []engine.SeatID, seed engine.See
 		return nil, nil, err
 	}
 	return h, slices.Clone(h.log), nil
+}
+
+// checkChips checks a carried game before dealing from it, since it comes
+// from a saved document. A table seats at most engine.MaxSeatsEver players
+// in all, numbered from 1, and each brings one starting stack, so the
+// chips carried, together with a starting stack for each seat new to the
+// game, are at most that many starting stacks. The sum is accumulated with
+// a check at every step, so no corrupt document can overflow it.
+func (r Rules) checkChips(state holdemGame, seats []engine.SeatID) error {
+	allowance := engine.MaxSeatsEver * r.StartingStack
+	ids := map[engine.SeatID]bool{}
+	total := 0
+	add := func(c int) error {
+		if c < 0 || c > allowance-total {
+			return fmt.Errorf("reading the game: the chips come to more than %d starting stacks", engine.MaxSeatsEver)
+		}
+		total += c
+		return nil
+	}
+	for s, c := range state.Stacks {
+		if s < 1 || s > engine.MaxSeatsEver {
+			return fmt.Errorf("reading the game: there is no seat %d", s)
+		}
+		ids[s] = true
+		if err := add(c); err != nil {
+			return err
+		}
+	}
+	for _, s := range seats {
+		if s < 1 || s > engine.MaxSeatsEver {
+			return fmt.Errorf("there is no seat %d", s)
+		}
+		if !ids[s] {
+			ids[s] = true
+			if err := add(r.StartingStack); err != nil {
+				return err
+			}
+		}
+	}
+	if len(ids) > engine.MaxSeatsEver {
+		return fmt.Errorf("reading the game: more than %d seats", engine.MaxSeatsEver)
+	}
+	return nil
 }
 
 type seatChips struct {
@@ -629,6 +668,15 @@ func (h *holdemHand) Apply(t engine.Turn, m engine.Move) ([]engine.Event, error)
 		return nil, err
 	}
 	return slices.Clone(h.log[n:]), nil
+}
+
+// Canonical stores a call as just a call, since the hand knows what it
+// calls.
+func (h *holdemHand) Canonical(_ engine.Turn, m engine.Move) engine.Move {
+	if m.Kind == "call" {
+		return engine.Move{Kind: "call"}
+	}
+	return m
 }
 
 func (h *holdemHand) Fallback(engine.Turn) engine.Move {

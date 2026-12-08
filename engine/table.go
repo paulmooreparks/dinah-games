@@ -315,12 +315,36 @@ func newUsageBook() usageBook {
 	return usageBook{Game: map[string]float64{}, Seats: map[SeatID]map[string]float64{}, Hands: map[int]map[string]float64{}}
 }
 
+// unitOther counts the usage of units past the first maxUnits-1.
+const unitOther = "other"
+
+// units counts the distinct units other than unitOther in the book and in
+// the units about to be added.
+func (b *usageBook) units(adding map[string]float64) int {
+	n := 0
+	for k := range b.Game {
+		if k != unitOther {
+			n++
+		}
+	}
+	for k := range adding {
+		if _, known := b.Game[k]; !known && k != unitOther {
+			n++
+		}
+	}
+	return n
+}
+
 func (b *usageBook) add(seat SeatID, hand int, u map[string]float64) {
+	// At most maxUnits keys, unitOther among them: a unit past the first
+	// maxUnits-1 is counted as unitOther.
 	clean := map[string]float64{}
 	for k, v := range u {
 		k = clipBytes(k, maxUnitName)
-		if _, known := b.Game[k]; !known && len(b.Game)+len(clean) >= maxUnits {
-			k = "other"
+		_, known := b.Game[k]
+		_, seen := clean[k]
+		if !known && !seen && k != unitOther && b.units(clean) >= maxUnits-1 {
+			k = unitOther
 		}
 		clean[k] += v
 	}
@@ -1267,6 +1291,10 @@ func (s *state) play(turn Turn, out askOutcome) error {
 // seat alone. A move the hand refuses changes nothing.
 func (s *state) apply(turn Turn, a Answer, public, detail string) error {
 	cur := s.current
+	a.Move = turn.Canonical(a.Move)
+	if c, ok := cur.hand.(Canonicaler); ok {
+		a.Move = c.Canonical(turn, a.Move)
+	}
 	events, err := cur.hand.Apply(turn, a.Move)
 	if err != nil {
 		return err

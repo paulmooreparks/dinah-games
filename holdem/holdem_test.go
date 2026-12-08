@@ -672,3 +672,36 @@ func TestTwoAllInsAtTheLargestStacksKeepEveryChip(t *testing.T) {
 		t.Fatalf("the pot is %d, want %d", h.pot(), 2*half)
 	}
 }
+
+// TestASavedGameIsHeldToItsChipAllowance reads carried games that no table
+// could have made: every stack legal but too many chips in all, more than
+// 24 seats, and a seat out of range. A game at exactly the allowance deals.
+func TestASavedGameIsHeldToItsChipAllowance(t *testing.T) {
+	rules := Rules{SmallBlind: 10, BigBlind: 20, StartingStack: 1000}
+	allowance := engine.MaxSeatsEver * rules.StartingStack
+	var seed engine.Seed
+	deal := func(stacks map[engine.SeatID]int, seats []engine.SeatID) error {
+		g, _ := json.Marshal(holdemGame{Stacks: stacks})
+		_, _, err := rules.Deal(g, seats, seed)
+		return err
+	}
+	if err := deal(map[engine.SeatID]int{1: allowance / 2, 2: allowance / 2}, []engine.SeatID{1, 2}); err != nil {
+		t.Fatalf("a game at the allowance was refused: %v", err)
+	}
+	if err := deal(map[engine.SeatID]int{1: allowance / 2, 2: allowance / 2}, []engine.SeatID{1, 2, 3}); err == nil {
+		t.Fatal("a new seat's starting stack took the game past its allowance")
+	}
+	if err := deal(map[engine.SeatID]int{1: allowance, 2: allowance}, []engine.SeatID{1, 2}); err == nil {
+		t.Fatal("two legal stacks over the allowance in all were accepted")
+	}
+	many := map[engine.SeatID]int{}
+	for i := 1; i <= engine.MaxSeatsEver+1; i++ {
+		many[engine.SeatID(i)] = 1
+	}
+	if err := deal(many, []engine.SeatID{1, 2}); err == nil {
+		t.Fatal("a game with more than 24 seats was accepted")
+	}
+	if err := deal(map[engine.SeatID]int{1: 500, 99: 500}, []engine.SeatID{1, 99}); err == nil {
+		t.Fatal("a seat numbered past 24 was accepted")
+	}
+}

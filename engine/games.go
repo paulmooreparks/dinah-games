@@ -135,6 +135,34 @@ func (t Turn) Allows(m Move) error {
 	return fmt.Errorf("%s is not allowed now", m.Kind)
 }
 
+// Canonical returns a move in the form that is stored: its kind, the
+// value of the option it matches when that option has one, and its amount
+// only for a ranged option. Whatever else a move was sent with is dropped,
+// so a stored move is never larger than its option. A move that matches no
+// option is returned as it is.
+func (t Turn) Canonical(m Move) Move {
+	if t.Allows(m) != nil {
+		return m
+	}
+	for _, o := range t.Options {
+		if o.Kind != m.Kind || (o.Value != "" && m.Value != "" && o.Value != m.Value) {
+			continue
+		}
+		if o.Ranged() {
+			return Move{Kind: m.Kind, Amount: m.Amount}
+		}
+		return Move{Kind: m.Kind, Value: o.Value}
+	}
+	return m
+}
+
+// Canonicaler is implemented by a hand whose rules store some moves in a
+// smaller form than Turn.Canonical gives, such as a call, whose amount the
+// hand already knows.
+type Canonicaler interface {
+	Canonical(t Turn, m Move) Move
+}
+
 // ErrNotYourTurn refuses a move for a seat the hand is not waiting for.
 var ErrNotYourTurn = errors.New("that seat is not to act")
 

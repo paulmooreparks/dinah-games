@@ -33,6 +33,16 @@ const (
 	numberWidth   = 20   // the widest whole number JSON writes, with a sign
 )
 
+// maxUnits are the most usage units a table keeps, each name distinct and
+// of the most bytes, every one of them a character JSON writes in six.
+func maxUnits() map[string]float64 {
+	units := map[string]float64{}
+	for u := 0; u < unitNames; u++ {
+		units[esc(unitBytes-1)+string(rune(u+1))] = -math.MaxFloat64
+	}
+	return units
+}
+
 // esc is a text of n characters that JSON writes in six bytes each.
 func esc(n int) string { return strings.Repeat("<", n) }
 
@@ -59,10 +69,7 @@ func maxMoves() int {
 // budget adds up the largest each bounded part of a saved table can be.
 func budget(t *testing.T) (table, hand int, parts map[string]int) {
 	allChips := seatsEver * MaxBuyIn * MaxBlind
-	units := map[string]float64{}
-	for u := 0; u < unitNames; u++ {
-		units[fmt.Sprintf("%s%02d", esc(unitBytes-2), u)] = -math.MaxFloat64
-	}
+	units := maxUnits()
 	stacks := map[engine.SeatID]int{}
 	for i := 1; i <= seatsEver; i++ {
 		stacks[engine.SeatID(i)] = allChips
@@ -220,10 +227,7 @@ func TestTheFullestTableFitsItsBudget(t *testing.T) {
 			engine.Note{At: at, Event: event("fallback-detail", 21, map[string]string{"detail": esc(detailBytes)}, engine.OnlySeats(21))})
 	}
 
-	units := map[string]float64{}
-	for u := 0; u < unitNames; u++ {
-		units[fmt.Sprintf("%s%02d", esc(unitBytes-2), u)] = -math.MaxFloat64
-	}
+	units := maxUnits()
 	usageSeats := map[string]any{}
 	for i := 1; i <= seatsEver; i++ {
 		usageSeats[fmt.Sprint(i)] = units

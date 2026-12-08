@@ -102,7 +102,7 @@ The backend guards the store where a document is created. Every save goes throug
 
 When the store is full, the backend starts from the host's list of documents. It deletes every hand document no table refers to: one whose table does not exist, or one numbered past a table's last finished hand, apart from the hand in progress while it is in progress. It then deletes the oldest finished hands of the least recently played table, then of the next. It never deletes a table's own document or a hand in progress. A deletion that fails leaves a hand that is still kept, and the next pruning deletes it.
 
-A hand is stored compactly, as its seed, its moves and the table's own notes (talk, moves the table made for a seat, introductions and the seed), and its log is worked out again by replaying the rules. Limits set when a table is made bound a saved table (Table 1).
+A hand is stored compactly, as its seed, its moves and the table's own notes (talk, moves the table made for a seat, introductions and the seed), and its log is worked out again by replaying the rules. Each move is stored in its canonical form, holding only what its option needs, so a call is stored as just a call and a stored move is never larger than the budget allows for it. Limits set when a table is made bound a saved table (Table 1).
 
 **Table 1** *Limits That Bound a Saved Table*
 
@@ -115,14 +115,14 @@ A hand is stored compactly, as its seed, its moves and the table's own notes (ta
 | Lines of talk kept per hand | 50, of at most 200 bytes |
 | A seat's name, bio, provider and model | 40, 400, 100 and 100 bytes |
 | Private detail of a move made for a seat | 300 bytes |
-| Usage units counted | 8, of at most 32 bytes |
+| Usage units counted | 8 keys of at most 32 bytes, "other" among them |
 | Title and game settings of a table | 100 characters and 1,024 bytes |
 
-*Note.* JSON can write a character in six bytes, and the budget allows for it. With these limits every amount in play stays below 2.4 billion, so the window's JavaScript, which reads numbers as doubles, reads every amount exactly.
+*Note.* JSON can write a character in six bytes, and the budget allows for it. A saved Hold 'Em game is checked before dealing: at most 24 seats, numbered from 1, and no more chips, counted with a check at every step, than 24 starting stacks. With these limits every amount in play stays below 2.4 billion, so the window's JavaScript, which reads numbers as doubles, reads every amount exactly.
 
 Every bet, raise or call in Hold 'Em puts at least a big blind into the pot, with three kinds of exception: at most six all-ins for less (short raises or short calls, one per player), the calls of a short raise's increment (at most five each), and the small blind's completion of the big blind. With at most 24 buy-ins of 100 big blinds in play, a hand has at most 2,400 moves of a big blind or more, 37 of the exceptions, 24 checks and 6 folds, 2,467 in all. Only checks and folds are made for a seat, so a hand has at most 30 of those.
 
-A test budgets each bounded part of a saved table at its largest: the seats, the standings, the game state, the usage, the recent summaries, the talk between hands, the settings, the owner's record, and the hand in progress with its moves, talk, notes of moves made for seats, and introductions. The sum is 537 KB for a table and 363 KB for a finished hand's document, both under the 1 MiB limit. A second test fills every part to its largest, with a raising war between the two biggest stacks at the largest blinds as the hand in progress, saves it, and checks that it fits the budget; it saves at 404 KB. These limits keep a table within Dinah's document limit, and nothing is trimmed to make a table fit.
+A test budgets each bounded part of a saved table at its largest: the seats, the standings, the game state, the usage, the recent summaries, the talk between hands, the settings, the owner's record, and the hand in progress with its moves, talk, notes of moves made for seats, and introductions. The sum is 539 KB for a table and 363 KB for a finished hand's document, both under the 1 MiB limit. A second test fills every part to its largest, with a raising war between the two biggest stacks at the largest blinds as the hand in progress, saves it, and checks that it fits the budget; it saves at 406 KB. These limits keep a table within Dinah's document limit, and nothing is trimmed to make a table fit.
 
 ## Hold 'Em's rules
 
