@@ -53,7 +53,7 @@ func TestAFinishedHandAndItsTableArePublishedTogether(t *testing.T) {
 			_, err := b.Do(bg, dinah.Host(), "advance", json.RawMessage(`{"table": "`+id+`"}`))
 			ended <- err
 		}()
-		<-held
+		reached(t, held, ended, "the table's write after the hand's document")
 		created := make(chan error, 1)
 		go func() {
 			_, err := b.Do(bg, dinah.Host(), "new-table", json.RawMessage(`{"title": "U", "seats": `+twoModels+`}`))

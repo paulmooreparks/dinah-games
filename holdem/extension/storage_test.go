@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/paulmooreparks/dinah-games/backend"
 	"github.com/paulmooreparks/dinah-games/backend/backendtest"
@@ -14,6 +15,26 @@ import (
 )
 
 const twoModels = `[{"kind": "model", "provider": "prov", "model": "small"}, {"kind": "model", "provider": "prov", "model": "small"}]`
+
+// holdBound is the longest a test waits for a caller to reach the point
+// where a hook holds it. It is far longer than any step takes, and far
+// shorter than the test binary's own timeout.
+const holdBound = 10 * time.Second
+
+// reached waits until a caller reaches the point where a hook holds it. It
+// fails the test at once if the caller finishes without being held, and
+// after holdBound if neither happens, so that a hook that is never called
+// fails the test quickly with its reason.
+func reached(t *testing.T, held <-chan struct{}, finished <-chan error, where string) {
+	t.Helper()
+	select {
+	case <-held:
+	case err := <-finished:
+		t.Fatalf("the caller finished (%v) without being held at %s; the hook that holds it was not called", err, where)
+	case <-time.After(holdBound):
+		t.Fatalf("no caller was held at %s within %v; the hook that holds it was not called", where, holdBound)
+	}
+}
 
 // agree reconciles, then checks from first principles that the stored
 // documents are what the tables allow: a hand document only for a table
@@ -400,7 +421,7 @@ func TestACreationWaitsForAnotherInProgress(t *testing.T) {
 		_, err := b.Do(bg, dinah.Host(), "advance", json.RawMessage(`{"table": "`+id+`"}`))
 		first <- err
 	}()
-	<-held
+	reached(t, held, first, "the finished hand's write")
 	if !b.WriteLocked() {
 		t.Fatal("a finished hand is being written without the write lock")
 	}
@@ -460,7 +481,7 @@ func TestAStepThatCreatesNothingDoesNotWaitForTheLock(t *testing.T) {
 		_, err := b.Do(bg, dinah.Host(), "advance", json.RawMessage(`{"table": "`+a+`"}`))
 		done <- err
 	}()
-	<-held
+	reached(t, held, done, "table A's finished hand's write")
 	out := do(t, b, dinah, "advance", `{"table": "`+c+`"}`)
 	if kind := out["step"].(map[string]any)["kind"]; kind != "moved" && kind != "introduced" {
 		t.Fatalf("the other table's step was %v", kind)
