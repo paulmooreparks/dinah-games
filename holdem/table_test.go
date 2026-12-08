@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1015,11 +1014,11 @@ func TestACallIsStoredAsACall(t *testing.T) {
 			call = o
 		}
 	}
-	amount, _ := strconv.Atoi(call.Value)
-	if err := tb.Move(bg, me, engine.Move{Kind: "call", Value: call.Value, Amount: amount + 1}, ""); err == nil {
+	amount := call.Amount
+	if err := tb.Move(bg, me, engine.Move{Kind: "call", Amount: amount + 1}, ""); err == nil {
 		t.Fatal("a call with the wrong amount was accepted")
 	}
-	if err := tb.Move(bg, me, engine.Move{Kind: "call", Value: call.Value, Amount: amount}, ""); err != nil {
+	if err := tb.Move(bg, me, engine.Move{Kind: "call", Amount: amount}, ""); err != nil {
 		t.Fatal(err)
 	}
 	rec := data.Current(t, "t1")

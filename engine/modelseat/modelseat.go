@@ -186,6 +186,8 @@ func OptionWords(o engine.Option) string {
 		return fmt.Sprintf("%s, with an amount from %d to %d", o.Kind, o.Min, o.Max)
 	case o.Value != "":
 		return o.Kind + " " + o.Value
+	case o.Amount != 0:
+		return fmt.Sprintf("%s %d", o.Kind, o.Amount)
 	}
 	return o.Kind
 }

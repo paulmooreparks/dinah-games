@@ -147,14 +147,14 @@ func TestTheOptionsAreTheOnlyLegalMoves(t *testing.T) {
 		t.Fatalf("%d turns", len(turns))
 	}
 	turn := turns[0]
-	want := []engine.Option{{Kind: "fold"}, {Kind: "call", Value: "20"}, {Kind: "raise", Min: 40, Max: 1000}}
+	want := []engine.Option{{Kind: "fold"}, {Kind: "call", Amount: 20}, {Kind: "raise", Min: 40, Max: 1000}}
 	if !slices.Equal(turn.Options, want) {
 		t.Fatalf("options %+v, want %+v", turn.Options, want)
 	}
 	if turn.Seat != turn.Hand {
 		t.Fatal("in Hold 'Em a seat plays its own hand")
 	}
-	for _, bad := range []engine.Move{check, {Kind: "raise", Amount: 39}, {Kind: "raise", Amount: 1001}, {Kind: "bet", Amount: 60}, {Kind: "call", Value: "10"}} {
+	for _, bad := range []engine.Move{check, {Kind: "raise", Amount: 39}, {Kind: "raise", Amount: 1001}, {Kind: "bet", Amount: 60}, {Kind: "call", Amount: 10}, {Kind: "call", Value: "20"}} {
 		if err := turn.Allows(bad); err == nil {
 			t.Fatalf("%+v was allowed", bad)
 		}

@@ -128,7 +128,7 @@ func TestAModelIsToldItsOwnCardsAndNoOneElses(t *testing.T) {
 }
 
 func TestPokerWordsAreReadAsMoves(t *testing.T) {
-	raiseTurn := engine.Turn{Options: []engine.Option{{Kind: "fold"}, {Kind: "call", Value: "20"}, {Kind: "raise", Min: 40, Max: 1000}}}
+	raiseTurn := engine.Turn{Options: []engine.Option{{Kind: "fold"}, {Kind: "call", Amount: 20}, {Kind: "raise", Min: 40, Max: 1000}}}
 	betTurn := engine.Turn{Options: []engine.Option{{Kind: "check"}, {Kind: "bet", Min: 20, Max: 500}}}
 	for _, c := range []struct {
 		fields map[string]any

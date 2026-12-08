@@ -1451,9 +1451,6 @@ func (s *state) play(turn Turn, out askOutcome) error {
 func (s *state) apply(turn Turn, a Answer, public, detail string) error {
 	cur := s.current
 	a.Move = turn.Canonical(a.Move)
-	if c, ok := cur.hand.(Canonicaler); ok {
-		a.Move = c.Canonical(turn, a.Move)
-	}
 	events, err := cur.hand.Apply(turn, a.Move)
 	if err != nil {
 		return err

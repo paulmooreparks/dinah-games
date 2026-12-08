@@ -14,6 +14,8 @@ The table owns the seats, joining and leaving between hands, the turn loop, each
 
 An illegal move is absent from the options, not refused after the fact. A list of fixed moves cannot express a no-limit raise, whose amount is any whole number from the minimum raise to the player's whole stack, so an option may carry a range. In Hold 'Em a turn might offer `fold`, `call 40` and `raise 80..1500`. In Spades a bid is a number from 0 to 13 or nil, and in trick play the options are the cards that follow suit. Every answer is checked against the options, and a person's buttons are drawn from them, so a person cannot make an illegal move either.
 
+An option's value, such as a card or a bid, is what tells it apart from other options of its kind, and a move must name it. A move that names no value matches no option that has one, even when only one card or one bid is allowed; it is refused, the seat is asked again with the reason, and the table moves for it if the second answer fails too. Nothing is inferred from there being one option left. A fixed amount, such as the 40 of a call, is the option's amount instead, which a move need not repeat.
+
 ### G3. The seat that decides and the hand it plays from are separate
 
 Bridge needs this, because the declarer plays the dummy's cards and the dummy's hand is shown to everyone after the opening lead. A turn says which seat decides and which hand it plays from. The rules declare partnerships as fixed groups of seats, and they own scoring and the end of the game. The tests include a small trick-taking game with bidding, partnerships and a dummy, which runs at the table without any change to it.

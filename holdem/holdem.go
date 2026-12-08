@@ -398,7 +398,7 @@ func (h *holdemHand) options() []engine.Option {
 		out = append(out, engine.Option{Kind: "check"})
 	}
 	if l.hasCall {
-		out = append(out, engine.Option{Kind: "call", Value: strconv.Itoa(l.call)})
+		out = append(out, engine.Option{Kind: "call", Amount: l.call})
 	}
 	if l.canRaise {
 		kind := "raise"
@@ -668,15 +668,6 @@ func (h *holdemHand) Apply(t engine.Turn, m engine.Move) ([]engine.Event, error)
 		return nil, err
 	}
 	return slices.Clone(h.log[n:]), nil
-}
-
-// Canonical stores a call as just a call, since the hand knows what it
-// calls.
-func (h *holdemHand) Canonical(_ engine.Turn, m engine.Move) engine.Move {
-	if m.Kind == "call" {
-		return engine.Move{Kind: "call"}
-	}
-	return m
 }
 
 func (h *holdemHand) Fallback(engine.Turn) engine.Move {

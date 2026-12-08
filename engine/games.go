@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"io"
 	"slices"
-	"strconv"
 )
 
 // SeatID identifies a seat at a table. Seats are numbered from 1.
@@ -82,12 +81,16 @@ type Turn struct {
 
 // Option is one kind of legal move. When Max is above zero the option
 // takes an amount from Min to Max, both included. When Value is set, the
-// option is that card, bid or fixed amount.
+// option is that card or bid, and a move must name it; options of one kind
+// are told apart by their values. When Amount is set on an option that
+// takes no range, it is the fixed amount the option moves, such as a
+// call's, which a move need not give.
 type Option struct {
-	Kind  string `json:"kind"`
-	Value string `json:"value,omitempty"`
-	Min   int    `json:"min,omitempty"`
-	Max   int    `json:"max,omitempty"`
+	Kind   string `json:"kind"`
+	Value  string `json:"value,omitempty"`
+	Amount int    `json:"amount,omitempty"`
+	Min    int    `json:"min,omitempty"`
+	Max    int    `json:"max,omitempty"`
 }
 
 // Ranged reports whether the option takes an amount.
@@ -109,12 +112,14 @@ func (t Turn) Allows(m Move) error {
 }
 
 // Match returns the one option a move matches, or the reason it matches
-// none. A move matches an option of its kind when any value it gives is
-// the option's value, its amount is within a ranged option's range, and
-// any amount it gives an unranged option is that option's value. A move
-// that fits more than one option, such as a card play that names no card,
-// is refused, since nothing says which was meant. Allows and Canonical
-// both use Match, so a stored move is the option that was allowed.
+// none. A move matches an option of its kind when its value is the
+// option's value, its amount is within a ranged option's range, and any
+// amount it gives an option without a range is that option's fixed amount.
+// A move must name the value of an option that has one: a card play or a
+// bid that names no card or bid matches nothing, even when only one card
+// or bid is allowed, since nothing says which was meant. Allows and
+// Canonical both use Match, so a stored move is the option that was
+// allowed.
 func (t Turn) Match(m Move) (Option, error) {
 	kindSeen := false
 	var found []Option
@@ -124,7 +129,7 @@ func (t Turn) Match(m Move) (Option, error) {
 			continue
 		}
 		kindSeen = true
-		if m.Value != "" && m.Value != o.Value {
+		if m.Value != o.Value {
 			continue
 		}
 		if o.Ranged() {
@@ -132,10 +137,8 @@ func (t Turn) Match(m Move) (Option, error) {
 				rangeErr = fmt.Errorf("%s must be between %d and %d", m.Kind, o.Min, o.Max)
 				continue
 			}
-		} else if m.Amount != 0 {
-			if v, err := strconv.Atoi(o.Value); err != nil || v != m.Amount {
-				continue
-			}
+		} else if m.Amount != 0 && m.Amount != o.Amount {
+			continue
 		}
 		found = append(found, o)
 	}
@@ -146,6 +149,8 @@ func (t Turn) Match(m Move) (Option, error) {
 		return Option{}, fmt.Errorf("%s fits more than one of the moves allowed; say which", m.Kind)
 	case rangeErr != nil:
 		return Option{}, rangeErr
+	case kindSeen && m.Value == "":
+		return Option{}, fmt.Errorf("%s must say which one, giving the value of one of the %s moves allowed", m.Kind, m.Kind)
 	case kindSeen:
 		return Option{}, fmt.Errorf("%s %s is not allowed now", m.Kind, m.Value)
 	}
@@ -154,8 +159,10 @@ func (t Turn) Match(m Move) (Option, error) {
 
 // Canonical returns a move in the form that is stored, built from the one
 // option it matches and nothing else: the option's kind, its own value,
-// and the move's amount only when the option is ranged. A move that matches
-// no option is returned as it is.
+// and the move's amount only when the option is ranged. An option's fixed
+// amount is not stored, since its value, not its amount, tells it apart
+// from other options of its kind. A move that matches no option is
+// returned as it is.
 func (t Turn) Canonical(m Move) Move {
 	o, err := t.Match(m)
 	if err != nil {
@@ -166,13 +173,6 @@ func (t Turn) Canonical(m Move) Move {
 		c.Amount = m.Amount
 	}
 	return c
-}
-
-// Canonicaler is implemented by a hand whose rules store some moves in a
-// smaller form than Turn.Canonical gives, such as a call, whose amount the
-// hand already knows.
-type Canonicaler interface {
-	Canonical(t Turn, m Move) Move
 }
 
 // ErrNotYourTurn refuses a move for a seat the hand is not waiting for.
