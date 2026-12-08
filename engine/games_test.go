@@ -67,3 +67,31 @@ func TestAMoveIsStoredInItsCanonicalForm(t *testing.T) {
 		}
 	}
 }
+
+// TestOneMatcherDecidesWhatIsAllowedAndStored covers the review's case:
+// two options of one kind told apart by value, where a move giving only an
+// amount must be stored with the value it matched, and a ranged option with
+// a value of its own.
+func TestOneMatcherDecidesWhatIsAllowedAndStored(t *testing.T) {
+	turn := Turn{Seat: 1, Hand: 1, Options: []Option{{Kind: "pay", Value: "10"}, {Kind: "pay", Value: "20"}, {Kind: "raise", Value: "hearts", Min: 2, Max: 9}}}
+	for in, want := range map[Move]Move{
+		{Kind: "pay", Amount: 20}:                   {Kind: "pay", Value: "20"},
+		{Kind: "pay", Amount: 10}:                   {Kind: "pay", Value: "10"},
+		{Kind: "pay", Value: "20"}:                  {Kind: "pay", Value: "20"},
+		{Kind: "raise", Amount: 5}:                  {Kind: "raise", Value: "hearts", Amount: 5},
+		{Kind: "raise", Value: "hearts", Amount: 9}: {Kind: "raise", Value: "hearts", Amount: 9},
+	} {
+		o, err := turn.Match(in)
+		if err != nil {
+			t.Fatalf("%+v refused: %v", in, err)
+		}
+		if got := turn.Canonical(in); got != want {
+			t.Fatalf("%+v is stored as %+v, want %+v (it matched %+v)", in, got, want, o)
+		}
+	}
+	for _, bad := range []Move{{Kind: "pay"}, {Kind: "pay", Amount: 15}, {Kind: "raise", Value: "spades", Amount: 5}, {Kind: "raise", Amount: 10}} {
+		if err := turn.Allows(bad); err == nil {
+			t.Fatalf("%+v was allowed", bad)
+		}
+	}
+}

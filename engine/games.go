@@ -104,56 +104,68 @@ type Move struct {
 // Allows checks a move against the turn's options and gives the reason
 // when it is not one of them.
 func (t Turn) Allows(m Move) error {
+	_, err := t.Match(m)
+	return err
+}
+
+// Match returns the one option a move matches, or the reason it matches
+// none. A move matches an option of its kind when any value it gives is
+// the option's value, its amount is within a ranged option's range, and
+// any amount it gives an unranged option is that option's value. A move
+// that fits more than one option, such as a card play that names no card,
+// is refused, since nothing says which was meant. Allows and Canonical
+// both use Match, so a stored move is the option that was allowed.
+func (t Turn) Match(m Move) (Option, error) {
 	kindSeen := false
+	var found []Option
+	var rangeErr error
 	for _, o := range t.Options {
 		if o.Kind != m.Kind {
 			continue
 		}
 		kindSeen = true
-		if o.Value != "" && m.Value != "" && m.Value != o.Value {
-			continue
-		}
-		if o.Value == "" && m.Value != "" {
+		if m.Value != "" && m.Value != o.Value {
 			continue
 		}
 		if o.Ranged() {
 			if m.Amount < o.Min || m.Amount > o.Max {
-				return fmt.Errorf("%s must be between %d and %d", m.Kind, o.Min, o.Max)
+				rangeErr = fmt.Errorf("%s must be between %d and %d", m.Kind, o.Min, o.Max)
+				continue
 			}
-			return nil
-		}
-		if m.Amount != 0 {
+		} else if m.Amount != 0 {
 			if v, err := strconv.Atoi(o.Value); err != nil || v != m.Amount {
 				continue
 			}
 		}
-		return nil
+		found = append(found, o)
 	}
-	if kindSeen {
-		return fmt.Errorf("%s %s is not allowed now", m.Kind, m.Value)
+	switch {
+	case len(found) == 1:
+		return found[0], nil
+	case len(found) > 1:
+		return Option{}, fmt.Errorf("%s fits more than one of the moves allowed; say which", m.Kind)
+	case rangeErr != nil:
+		return Option{}, rangeErr
+	case kindSeen:
+		return Option{}, fmt.Errorf("%s %s is not allowed now", m.Kind, m.Value)
 	}
-	return fmt.Errorf("%s is not allowed now", m.Kind)
+	return Option{}, fmt.Errorf("%s is not allowed now", m.Kind)
 }
 
-// Canonical returns a move in the form that is stored: its kind, the
-// value of the option it matches when that option has one, and its amount
-// only for a ranged option. Whatever else a move was sent with is dropped,
-// so a stored move is never larger than its option. A move that matches no
-// option is returned as it is.
+// Canonical returns a move in the form that is stored, built from the one
+// option it matches and nothing else: the option's kind, its own value,
+// and the move's amount only when the option is ranged. A move that matches
+// no option is returned as it is.
 func (t Turn) Canonical(m Move) Move {
-	if t.Allows(m) != nil {
+	o, err := t.Match(m)
+	if err != nil {
 		return m
 	}
-	for _, o := range t.Options {
-		if o.Kind != m.Kind || (o.Value != "" && m.Value != "" && o.Value != m.Value) {
-			continue
-		}
-		if o.Ranged() {
-			return Move{Kind: m.Kind, Amount: m.Amount}
-		}
-		return Move{Kind: m.Kind, Value: o.Value}
+	c := Move{Kind: o.Kind, Value: o.Value}
+	if o.Ranged() {
+		c.Amount = m.Amount
 	}
-	return m
+	return c
 }
 
 // Canonicaler is implemented by a hand whose rules store some moves in a
