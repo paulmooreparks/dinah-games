@@ -17,15 +17,15 @@ import (
 // together under one hold of the lock, it waits, then finds room.
 func TestAFinishedHandAndItsTableArePublishedTogether(t *testing.T) {
 	for _, together := range []bool{false, true} {
-		dinah := newStandInDinah(t)
+		dinah := standIn(t)
 		b := backend.New(Game, seeds())
 		b.SetUnbatched(!together)
 		id := do(t, b, dinah, "new-table", `{"title": "T", "seats": `+twoModels+`}`)["table"].(string)
 		// The first hand: until it is recorded as finished, there is no
 		// finished hand to prune, only the hand being finished.
 		untilHandOverDue(t, b, dinah, id)
-		dinah.limit = len(dinah.docs) + 1
-		b.MaxDocuments = dinah.limit
+		dinah.SetLimit(dinah.Count() + 1)
+		b.MaxDocuments = dinah.Limit()
 
 		held, release := make(chan struct{}), make(chan struct{})
 		var once, freed sync.Once
@@ -42,7 +42,7 @@ func TestAFinishedHandAndItsTableArePublishedTogether(t *testing.T) {
 		} else {
 			// The table's write, after the hand's document has been saved
 			// and the lock let go.
-			dinah.before = func(tool, op, name string) {
+			dinah.Before = func(tool, op, name string) {
 				if tool == "host.data" && op == "write" && name == "table-"+id {
 					hold()
 				}
@@ -50,13 +50,13 @@ func TestAFinishedHandAndItsTableArePublishedTogether(t *testing.T) {
 		}
 		ended := make(chan error, 1)
 		go func() {
-			_, err := b.Do(bg, dinah.host(), "advance", json.RawMessage(`{"table": "`+id+`"}`))
+			_, err := b.Do(bg, dinah.Host(), "advance", json.RawMessage(`{"table": "`+id+`"}`))
 			ended <- err
 		}()
 		<-held
 		created := make(chan error, 1)
 		go func() {
-			_, err := b.Do(bg, dinah.host(), "new-table", json.RawMessage(`{"title": "U", "seats": `+twoModels+`}`))
+			_, err := b.Do(bg, dinah.Host(), "new-table", json.RawMessage(`{"title": "U", "seats": `+twoModels+`}`))
 			created <- err
 		}()
 		if !together {
@@ -82,8 +82,8 @@ func TestAFinishedHandAndItsTableArePublishedTogether(t *testing.T) {
 		if err := <-created; err != nil {
 			t.Fatalf("saved together, the creation after the hand's end gave %v", err)
 		}
-		if len(dinah.docs) > dinah.limit {
-			t.Fatalf("%d documents in a store of %d", len(dinah.docs), dinah.limit)
+		if dinah.Count() > dinah.Limit() {
+			t.Fatalf("%d documents in a store of %d", dinah.Count(), dinah.Limit())
 		}
 		agree(t, b, dinah)
 	}

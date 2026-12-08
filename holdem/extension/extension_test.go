@@ -6,150 +6,37 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"net/http"
-	"net/http/httptest"
-	"regexp"
 	"slices"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	sdk "github.com/paulmooreparks/dinah-extension-go"
 
 	"github.com/paulmooreparks/dinah-games/backend"
+	"github.com/paulmooreparks/dinah-games/backend/backendtest"
 	"github.com/paulmooreparks/dinah-games/engine"
 )
 
-// standInDinah answers the host services a game's backend calls, as Dinah
-// would, without starting any provider. Its private documents follow
-// Dinah's rules: a name of letters, digits, dots, hyphens and underscores,
-// and at most 1 MiB of JSON.
-type standInDinah struct {
-	mu    sync.Mutex
-	limit int // documents kept at most, as Dinah's 1,000
-	// fail, when set, is asked before each write and delete. It says
-	// whether the operation fails, and whether it takes effect first, as
-	// when a reply is lost after the host has done the work.
-	fail func(op, name string) (fails, done bool)
-	// before, when set, is called before each host call is served, outside
-	// the host's own lock, so a test can hold a caller at that point.
-	before func(tool, op, name string)
-	// asked, when set, is called for each model call.
-	asked  func()
-	docs   map[string][]byte
-	asks   []map[string]any
-	server *httptest.Server
-}
-
-var documentName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
-
-const documentLimit = 1 << 20
-
-func newStandInDinah(t *testing.T) *standInDinah {
-	d := &standInDinah{docs: map[string][]byte{}, limit: backend.MaxDocuments}
-	d.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer secret" {
-			http.Error(w, "no", http.StatusUnauthorized)
-			return
-		}
-		var req sdk.HostRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			t.Error(err)
-			return
-		}
-		result, err := d.serve(req.Tool, req.Input)
-		resp := sdk.HostResponse{}
-		if err != nil {
-			resp.Error = err.Error()
-		} else {
-			resp.Result, _ = json.Marshal(result)
-		}
-		json.NewEncoder(w).Encode(resp)
-	}))
-	t.Cleanup(d.server.Close)
-	return d
-}
-
-func (d *standInDinah) host() *sdk.Host {
-	return &sdk.Host{Scope: sdk.Scope{URL: d.server.URL, Token: "secret"}}
-}
-
-func (d *standInDinah) serve(tool string, raw json.RawMessage) (any, error) {
-	if d.before != nil {
-		var in struct{ Op, Name string }
-		json.Unmarshal(raw, &in)
-		d.before(tool, in.Op, in.Name)
-	}
-	if tool == "host.ask" && d.asked != nil {
-		d.asked()
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	switch tool {
-	case "host.models":
-		return []map[string]any{{"provider": "prov", "model": "small", "name": "Small", "unit": "tokens", "local": true}}, nil
-	case "host.ask":
-		var in map[string]any
-		json.Unmarshal(raw, &in)
-		d.asks = append(d.asks, in)
-		input, _ := in["input"].(string)
-		answer := `{"action": "fold"}`
+// standIn starts the shared stand-in for Dinah's host services, keeping as
+// many documents as Dinah does, and answers for every model as a cautious
+// Hold 'Em player that folds unless it can check or call.
+func standIn(t *testing.T) *backendtest.Dinah {
+	d := backendtest.New(t, backend.MaxDocuments)
+	var introduced atomic.Int64
+	d.Answer = func(input string) string {
 		switch {
 		case strings.Contains(input, "introduce yourself"):
-			answer = fmt.Sprintf(`{"name": "Bot %d", "bio": "I count cards."}`, len(d.asks))
+			return fmt.Sprintf(`{"name": "Bot %d", "bio": "I count cards."}`, introduced.Add(1))
 		case strings.Contains(input, "- check\n"):
-			answer = `{"action": "check"}`
+			return `{"action": "check"}`
 		case strings.Contains(input, "- call "):
-			answer = `{"action": "call", "say": "I'll see that."}`
+			return `{"action": "call", "say": "I'll see that."}`
 		}
-		return map[string]any{"text": answer, "provider": in["provider"], "model": in["model"],
-			"cost": map[string]any{"unit": "tokens", "in": len(input) / 4, "out": 12}}, nil
-	case "host.data":
-		var in struct {
-			Op       string          `json:"op"`
-			Name     string          `json:"name"`
-			Document json.RawMessage `json:"document"`
-		}
-		json.Unmarshal(raw, &in)
-		if in.Op == "list" {
-			names := []string{}
-			for n := range d.docs {
-				names = append(names, n)
-			}
-			slices.Sort(names)
-			return map[string]any{"names": names, "found": true}, nil
-		}
-		if d.fail != nil && (in.Op == "write" || in.Op == "delete") {
-			if fails, done := d.fail(in.Op, in.Name); fails {
-				if done {
-					d.applyLocked(in.Op, in.Name, in.Document)
-				}
-				return nil, fmt.Errorf("the %s of %s failed", in.Op, in.Name)
-			}
-		}
-		if !documentName.MatchString(in.Name) {
-			return nil, fmt.Errorf("a private document's name is letters, digits, dots, hyphens and underscores")
-		}
-		switch in.Op {
-		case "read":
-			doc, ok := d.docs[in.Name]
-			return map[string]any{"document": json.RawMessage(doc), "found": ok}, nil
-		case "write":
-			if len(in.Document) > documentLimit || !json.Valid(in.Document) {
-				return nil, fmt.Errorf("the document %s is %d bytes, over the limit", in.Name, len(in.Document))
-			}
-			if _, ok := d.docs[in.Name]; !ok && len(d.docs) >= d.limit {
-				return nil, fmt.Errorf("an extension keeps at most %d documents", d.limit)
-			}
-			d.docs[in.Name] = slices.Clone(in.Document)
-			return map[string]any{"found": true}, nil
-		case "delete":
-			delete(d.docs, in.Name)
-			return map[string]any{"found": true}, nil
-		}
+		return `{"action": "fold"}`
 	}
-	return nil, fmt.Errorf("unknown host tool %s", tool)
+	return d
 }
 
 var bg = context.Background()
@@ -160,9 +47,9 @@ func seeds() *rand.ChaCha8 {
 	return rand.NewChaCha8(k)
 }
 
-func do(t *testing.T, b *backend.Backend, d *standInDinah, action string, input string) map[string]any {
+func do(t *testing.T, b *backend.Backend, d *backendtest.Dinah, action string, input string) map[string]any {
 	t.Helper()
-	out, err := b.Do(bg, d.host(), action, json.RawMessage(input))
+	out, err := b.Do(bg, d.Host(), action, json.RawMessage(input))
 	if err != nil {
 		t.Fatalf("%s: %v", action, err)
 	}
@@ -219,7 +106,7 @@ func TestEachActionDeclaresItsEffect(t *testing.T) {
 }
 
 func TestAWholeGameRunsThroughTheHostServices(t *testing.T) {
-	dinah := newStandInDinah(t)
+	dinah := standIn(t)
 	b := backend.New(Game, seeds())
 	models := do(t, b, dinah, "models", `{}`)
 	if len(models["models"].([]any)) != 1 {
@@ -242,8 +129,9 @@ func TestAWholeGameRunsThroughTheHostServices(t *testing.T) {
 	if hands != 2 {
 		t.Fatal("two hands were not played")
 	}
-	if len(dinah.asks) == 0 || dinah.asks[0]["provider"] != "prov" || dinah.asks[0]["model"] != "small" || dinah.asks[0]["json"] != true {
-		t.Fatalf("the models were not asked as configured: %v", dinah.asks[:1])
+	asks := dinah.Asks()
+	if len(asks) == 0 || asks[0]["provider"] != "prov" || asks[0]["model"] != "small" || asks[0]["json"] != true {
+		t.Fatalf("the models were not asked as configured: %v", asks[:1])
 	}
 	list := do(t, b, dinah, "tables", `{}`)
 	tables := list["tables"].([]any)
@@ -269,7 +157,7 @@ func TestAWholeGameRunsThroughTheHostServices(t *testing.T) {
 }
 
 func TestAPersonPlaysThroughTheMoveAction(t *testing.T) {
-	dinah := newStandInDinah(t)
+	dinah := standIn(t)
 	b := backend.New(Game, seeds())
 	created := do(t, b, dinah, "new-table", `{"title": "Heads up", "seats": [{"kind": "person", "name": "Me"}, {"kind": "model", "provider": "prov", "model": "small"}]}`)
 	id := created["table"].(string)
@@ -285,7 +173,7 @@ func TestAPersonPlaysThroughTheMoveAction(t *testing.T) {
 		if !ok {
 			t.Fatalf("the person's view has no turn: %v", view)
 		}
-		if _, err := b.Do(bg, dinah.host(), "move", json.RawMessage(`{"table": "`+id+`", "move": {"kind": "raise", "amount": 1}}`)); err == nil {
+		if _, err := b.Do(bg, dinah.Host(), "move", json.RawMessage(`{"table": "`+id+`", "move": {"kind": "raise", "amount": 1}}`)); err == nil {
 			t.Fatal("an illegal move was accepted")
 		}
 		kind := "fold"
@@ -311,7 +199,7 @@ func TestALongGameKeepsEachHandInADocument(t *testing.T) {
 	if testing.Short() {
 		t.Skip("a long game")
 	}
-	dinah := newStandInDinah(t)
+	dinah := standIn(t)
 	b := backend.New(Game, seeds())
 	seats := strings.TrimSuffix(strings.Repeat(`{"kind": "model", "provider": "prov", "model": "small"},`, 6), ",")
 	created := do(t, b, dinah, "new-table", `{"title": "Long", "settings": {"talkBetweenHands": true}, "game": {"startingStack": 2000}, "seats": [`+seats+`]}`)
@@ -327,10 +215,11 @@ func TestALongGameKeepsEachHandInADocument(t *testing.T) {
 			t.Fatalf("the game stopped after %v hands", hands)
 		}
 	}
-	table := len(dinah.docs["table-"+id])
+	tableDoc, _ := dinah.Document("table-" + id)
+	table := len(tableDoc)
 	largest := 0
 	for n := 1; n <= 60; n++ {
-		doc, ok := dinah.docs[engine.HandKey(id, n)]
+		doc, ok := dinah.Document(engine.HandKey(id, n))
 		if !ok {
 			t.Fatalf("hand %d has no document", n)
 		}
@@ -347,8 +236,8 @@ func TestALongGameKeepsEachHandInADocument(t *testing.T) {
 // full, the oldest hands of the table played least recently go first, no
 // table's own document is dropped, and a dropped hand reads as pruned.
 func TestPruningDropsTheLeastRecentlyPlayedTablesOldestHandsFirst(t *testing.T) {
-	dinah := newStandInDinah(t)
-	dinah.limit = 30
+	dinah := standIn(t)
+	dinah.SetLimit(30)
 	b := backend.New(Game, seeds())
 	b.MaxDocuments = 30
 	clock := time.Date(2026, 12, 9, 2, 0, 0, 0, time.UTC)
@@ -367,38 +256,27 @@ func TestPruningDropsTheLeastRecentlyPlayedTablesOldestHandsFirst(t *testing.T) 
 	play(a, 10)
 	c := do(t, b, dinah, "new-table", `{"title": "B", "seats": `+seats+`}`)["table"].(string)
 	play(c, 25)
-	if n := len(dinah.docs); n > 30 {
+	if n := dinah.Count(); n > 30 {
 		t.Fatalf("the store holds %d documents", n)
 	}
 	for _, doc := range []string{"table-" + a, "table-" + c} {
-		if _, ok := dinah.docs[doc]; !ok {
+		if _, ok := dinah.Document(doc); !ok {
 			t.Fatalf("%s was dropped", doc)
 		}
 	}
-	if _, ok := dinah.docs[engine.HandKey(a, 1)]; ok {
+	if _, ok := dinah.Document(engine.HandKey(a, 1)); ok {
 		t.Fatal("table A, played least recently, kept its oldest hand")
 	}
-	if _, ok := dinah.docs[engine.HandKey(c, 25)]; !ok {
+	if _, ok := dinah.Document(engine.HandKey(c, 25)); !ok {
 		t.Fatal("table B lost its newest hand")
 	}
 	// A hand that was dropped reads as pruned, and a kept one still reads.
 	fresh := backend.New(Game, seeds())
-	if _, err := fresh.Hand(bg, dinah.host(), a, 1); !errors.Is(err, engine.ErrPruned) {
+	if _, err := fresh.Hand(bg, dinah.Host(), a, 1); !errors.Is(err, engine.ErrPruned) {
 		t.Fatalf("reading a dropped hand gave %v", err)
 	}
-	if rec, err := fresh.Hand(bg, dinah.host(), c, 25); err != nil || rec.Number != 25 {
+	if rec, err := fresh.Hand(bg, dinah.Host(), c, 25); err != nil || rec.Number != 25 {
 		t.Fatalf("reading a kept hand gave %+v, %v", rec.Number, err)
-	}
-}
-
-func (d *standInDinah) applyLocked(op, name string, doc json.RawMessage) {
-	switch op {
-	case "write":
-		if _, ok := d.docs[name]; ok || len(d.docs) < d.limit {
-			d.docs[name] = slices.Clone(doc)
-		}
-	case "delete":
-		delete(d.docs, name)
 	}
 }
 
@@ -440,7 +318,7 @@ func TestGameSettingsAreHeldToPortableLimits(t *testing.T) {
 // TestTheHandLimitIsATableSetting opens Hold 'Em tables with no hand limit
 // by default, with a limit set, and with one over the maximum.
 func TestTheHandLimitIsATableSetting(t *testing.T) {
-	dinah := newStandInDinah(t)
+	dinah := standIn(t)
 	b := backend.New(Game, seeds())
 	plain := do(t, b, dinah, "new-table", `{"title": "T", "seats": `+twoModels+`}`)
 	if strings.Contains(fmt.Sprint(plain["view"]), "handLimit") {
@@ -458,7 +336,7 @@ func TestTheHandLimitIsATableSetting(t *testing.T) {
 			break
 		}
 	}
-	if _, err := b.Do(bg, dinah.host(), "new-table", json.RawMessage(`{"title": "T", "settings": {"handLimit": 1001}, "seats": `+twoModels+`}`)); err == nil {
+	if _, err := b.Do(bg, dinah.Host(), "new-table", json.RawMessage(`{"title": "T", "settings": {"handLimit": 1001}, "seats": `+twoModels+`}`)); err == nil {
 		t.Fatal("a hand limit over the maximum was accepted")
 	}
 }

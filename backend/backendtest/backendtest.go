@@ -30,6 +30,17 @@ type Dinah struct {
 	// for every host.ask, outside the host's lock.
 	Answer func(input string) string
 
+	// Before, when set, is called before each host call is served, outside
+	// the host's lock, with the call's tool and, for host.data, its
+	// operation and document name. A test uses it to hold a caller at that
+	// point, or to look at the backend's state as each call arrives.
+	Before func(tool, op, name string)
+
+	// Fail, when set, is asked before each write and delete. It says
+	// whether the operation fails, and whether it takes effect first, as
+	// when the reply is lost after the host has done the work.
+	Fail func(op, name string) (fails, done bool)
+
 	server *httptest.Server
 }
 
@@ -96,7 +107,56 @@ func (d *Dinah) Asks() []map[string]any {
 	return slices.Clone(d.asks)
 }
 
+// Documents returns a copy of every stored document, by name.
+func (d *Dinah) Documents() map[string][]byte {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make(map[string][]byte, len(d.docs))
+	for n, doc := range d.docs {
+		out[n] = slices.Clone(doc)
+	}
+	return out
+}
+
+// Count returns the number of stored documents.
+func (d *Dinah) Count() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.docs)
+}
+
+// Put stores a document directly, as if an earlier run had written it,
+// whatever the limit.
+func (d *Dinah) Put(name string, doc []byte) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.docs[name] = slices.Clone(doc)
+}
+
+// Limit returns the most documents the stand-in keeps.
+func (d *Dinah) Limit() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.limit
+}
+
+// SetLimit changes the most documents the stand-in keeps. Documents
+// already stored stay, even when there are more than the new limit.
+func (d *Dinah) SetLimit(n int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.limit = n
+}
+
 func (d *Dinah) serve(tool string, raw json.RawMessage) (any, error) {
+	if d.Before != nil {
+		var in struct {
+			Op   string `json:"op"`
+			Name string `json:"name"`
+		}
+		json.Unmarshal(raw, &in)
+		d.Before(tool, in.Op, in.Name)
+	}
 	switch tool {
 	case "host.models":
 		return []map[string]any{{"provider": "prov", "model": "small", "name": "Small", "unit": "tokens", "local": true}}, nil
@@ -137,19 +197,37 @@ func (d *Dinah) serve(tool string, raw json.RawMessage) (any, error) {
 		case "read":
 			doc, ok := d.docs[in.Name]
 			return map[string]any{"document": json.RawMessage(doc), "found": ok}, nil
-		case "write":
-			if len(in.Document) > DocumentLimit || !json.Valid(in.Document) {
-				return nil, fmt.Errorf("the document %s is %d bytes, over the limit", in.Name, len(in.Document))
+		case "write", "delete":
+			if d.Fail != nil {
+				if fails, done := d.Fail(in.Op, in.Name); fails {
+					if done {
+						d.applyLocked(in.Op, in.Name, in.Document)
+					}
+					return nil, fmt.Errorf("the %s of %s failed", in.Op, in.Name)
+				}
 			}
-			if _, ok := d.docs[in.Name]; !ok && len(d.docs) >= d.limit {
-				return nil, fmt.Errorf("an extension keeps at most %d documents", d.limit)
+			if err := d.applyLocked(in.Op, in.Name, in.Document); err != nil {
+				return nil, err
 			}
-			d.docs[in.Name] = slices.Clone(in.Document)
-			return map[string]any{"found": true}, nil
-		case "delete":
-			delete(d.docs, in.Name)
 			return map[string]any{"found": true}, nil
 		}
 	}
 	return nil, fmt.Errorf("unknown host tool %s", tool)
+}
+
+// applyLocked writes or deletes a document as Dinah does. The caller holds
+// the lock.
+func (d *Dinah) applyLocked(op, name string, doc json.RawMessage) error {
+	if op == "delete" {
+		delete(d.docs, name)
+		return nil
+	}
+	if len(doc) > DocumentLimit || !json.Valid(doc) {
+		return fmt.Errorf("the document %s is %d bytes, over the limit", name, len(doc))
+	}
+	if _, ok := d.docs[name]; !ok && len(d.docs) >= d.limit {
+		return fmt.Errorf("an extension keeps at most %d documents", d.limit)
+	}
+	d.docs[name] = slices.Clone(doc)
+	return nil
 }
