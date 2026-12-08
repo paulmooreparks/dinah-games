@@ -185,7 +185,9 @@ func contractWords(c string) string {
 // Interpret reads a call or a card in the forms a model is likely to write
 // them, such as {"move": "bid", "value": "4s"}, {"move": "3NT"}, {"move":
 // "x"} or {"move": "play", "value": "10h"}, and returns the move only when
-// it is one the turn allows. Otherwise the shared reader reads the answer.
+// it is one the turn allows. Otherwise, and whenever a bid or card cannot
+// be read, the shared reader reads the answer with the model's own value,
+// so a move is never passed on without the value the model gave.
 func (Rules) Interpret(fields map[string]any, t engine.Turn) (engine.Move, bool) {
 	str := func(k string) string {
 		s, _ := fields[k].(string)
@@ -207,9 +209,17 @@ func (Rules) Interpret(fields map[string]any, t engine.Turn) (engine.Move, bool)
 	case "pass", "double", "redouble":
 		m = engine.Move{Kind: kind}
 	case "bid":
-		m = engine.Move{Kind: "bid", Value: bidValue(value)}
+		b := bidValue(value)
+		if b == "" {
+			return engine.Move{}, false
+		}
+		m = engine.Move{Kind: "bid", Value: b}
 	case "play":
-		m = engine.Move{Kind: "play", Value: cardValue(value)}
+		c := cardValue(value)
+		if c == "" {
+			return engine.Move{}, false
+		}
+		m = engine.Move{Kind: "play", Value: c}
 	default:
 		if b := bidValue(kind); b != "" {
 			m = engine.Move{Kind: "bid", Value: b}
