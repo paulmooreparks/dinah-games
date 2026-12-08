@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -115,13 +116,44 @@ func compare(listed, actual map[string]string) error {
 }
 
 // trialSign signs a copy of the package with a key made for the purpose and
-// verifies the copy with the SDK.
+// verifies the copy with the SDK. Removing the copy is part of the result:
+// the check fails unless the copy is gone afterwards, and when both the
+// check and the removal fail, the error reports both.
 func trialSign(root string, m sdk.Manifest) error {
-	tmp, err := os.MkdirTemp("", "dinah-games-check-")
+	tmp, err := os.MkdirTemp(scratch, "dinah-games-check-")
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(tmp)
+	err = signCopy(root, tmp, m)
+	return errors.Join(err, removeCopy(tmp))
+}
+
+// scratch is the directory the signed copy is made in, or empty for the
+// system's temporary directory. signFiles and removeTree sign and remove
+// the copy. A test replaces them to make either step fail.
+var (
+	scratch    = ""
+	signFiles  = sdk.Sign
+	removeTree = os.RemoveAll
+)
+
+// removeCopy removes the signed copy and confirms that it is gone.
+func removeCopy(tmp string) error {
+	if err := removeTree(tmp); err != nil {
+		return fmt.Errorf("removing the signed copy at %s: %w", tmp, err)
+	}
+	switch _, err := os.Lstat(tmp); {
+	case err == nil:
+		return fmt.Errorf("the signed copy at %s is still on disk after its removal", tmp)
+	case !errors.Is(err, fs.ErrNotExist):
+		return fmt.Errorf("confirming the signed copy at %s is gone: %w", tmp, err)
+	}
+	return nil
+}
+
+// signCopy copies the package into tmp, signs the copy with a key made for
+// the purpose, and verifies it.
+func signCopy(root, tmp string, m sdk.Manifest) error {
 	names := append([]string{sdk.ManifestFile}, sortedKeys(m.Files)...)
 	for _, p := range names {
 		if err := copyFile(filepath.Join(root, filepath.FromSlash(p)), filepath.Join(tmp, filepath.FromSlash(p))); err != nil {
@@ -132,7 +164,7 @@ func trialSign(root string, m sdk.Manifest) error {
 	if err != nil {
 		return err
 	}
-	signed, err := sdk.Sign(tmp, key)
+	signed, err := signFiles(tmp, key)
 	if err != nil {
 		return fmt.Errorf("signing a copy of the package: %w", err)
 	}

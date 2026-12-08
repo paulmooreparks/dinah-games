@@ -1,7 +1,9 @@
 package main
 
 import (
+	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -139,5 +141,76 @@ func TestTheCheckFailsABackendThatIsNotAProgramForItsSystem(t *testing.T) {
 	}
 	if err := executableFor(other, self); err == nil {
 		t.Fatalf("a %s program passed as a %s backend", runtime.GOOS, other)
+	}
+}
+
+// inScratch makes the signed copy in a directory of the test's own, so the
+// test can see whether a copy is left behind, and restores the signing and
+// removal steps afterwards.
+func inScratch(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	scratch = dir
+	t.Cleanup(func() { scratch, signFiles, removeTree = "", sdk.Sign, os.RemoveAll })
+	return dir
+}
+
+func leftBehind(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+// TestTheSignedCopyIsGoneAfterTheCheck requires the signed copy to be
+// removed whether the check passes or fails.
+func TestTheSignedCopyIsGoneAfterTheCheck(t *testing.T) {
+	root := fakePackage(t, nil)
+	dir := inScratch(t)
+	if err := check(root); err != nil {
+		t.Fatal(err)
+	}
+	if left := leftBehind(t, dir); len(left) > 0 {
+		t.Fatalf("a passing check left %v behind", left)
+	}
+	signFiles = func(string, ed25519.PrivateKey) (sdk.Manifest, error) {
+		return sdk.Manifest{}, errors.New("an injected signing failure")
+	}
+	if err := check(root); err == nil || !strings.Contains(err.Error(), "an injected signing failure") {
+		t.Fatalf("a failed signing gave %v", err)
+	}
+	if left := leftBehind(t, dir); len(left) > 0 {
+		t.Fatalf("a failing check left %v behind", left)
+	}
+}
+
+// TestACopyThatIsNotRemovedFailsTheCheck injects a failed removal, and a
+// removal that reports success but leaves the copy, into a check that
+// otherwise passes, and then into one that fails.
+func TestACopyThatIsNotRemovedFailsTheCheck(t *testing.T) {
+	root := fakePackage(t, nil)
+	inScratch(t)
+	removeTree = func(string) error { return errors.New("an injected removal failure") }
+	if err := check(root); err == nil || !strings.Contains(err.Error(), "an injected removal failure") {
+		t.Fatalf("a failed removal gave %v", err)
+	}
+	removeTree = func(string) error { return nil }
+	if err := check(root); err == nil || !strings.Contains(err.Error(), "still on disk") {
+		t.Fatalf("a copy left on disk gave %v", err)
+	}
+	// Both fail: the error reports both.
+	removeTree = func(string) error { return errors.New("an injected removal failure") }
+	signFiles = func(string, ed25519.PrivateKey) (sdk.Manifest, error) {
+		return sdk.Manifest{}, errors.New("an injected signing failure")
+	}
+	err := check(root)
+	if err == nil || !strings.Contains(err.Error(), "an injected signing failure") || !strings.Contains(err.Error(), "an injected removal failure") {
+		t.Fatalf("a failed check and a failed removal gave %v", err)
 	}
 }
