@@ -24,11 +24,13 @@ The engine is game-neutral, and each game is a package of rules on top of it (Ta
 | `spades` | Partnership Spades for four players, as Pagat.com describes the standard game, and how it describes a hand to a model |
 | `spades/extension` | The Spades extension's identity |
 | `spades/cmd/dinah-spades` | The Spades extension's backend program |
-| `bridge` | Chicago bridge for four players, as Pagat.com describes it; the rules only, with the extension to come |
-| `holdem/web`, `spades/web` | Each extension's pages, placeholders for now |
+| `bridge` | Chicago bridge for four players, as Pagat.com describes it, and how it describes a deal to a model |
+| `bridge/extension` | The Bridge extension's identity |
+| `bridge/cmd/dinah-bridge` | The Bridge extension's backend program |
+| `holdem/web`, `spades/web`, `bridge/web` | Each extension's pages, placeholders for now |
 | `tools` | The packaging script, and the program that writes and checks a package's inventory |
 
-*Note.* Both manifests declare the models.ask and data.private permissions, which the extension SDK accepts from v0.1.4. The extensions' pages are not yet built.
+*Note.* All three manifests declare the models.ask and data.private permissions, which the extension SDK accepts from v0.1.4. The extensions' pages are not yet built.
 
 The design, and the reasons for it, are in [docs/design.md](docs/design.md).
 
@@ -44,13 +46,13 @@ go test -race ./...
 
 ## Packaging
 
-The build script makes an unsigned package directory for each game, under `dist/dinah-holdem` and `dist/dinah-spades`. It needs PowerShell 7.
+The build script makes an unsigned package directory for each game, under `dist/dinah-holdem`, `dist/dinah-spades` and `dist/dinah-bridge`. It needs PowerShell 7.
 
 ```powershell
 pwsh tools/build.ps1
 ```
 
-Each package holds amd64 backends for Windows, Linux and macOS, the game's pages, the licence files, and a manifest that lists every file with its SHA-256 hash. The script then checks the package as the extension SDK will. The manifest must pass the SDK's validation, its inventory must match the files exactly, every backend must be an amd64 program for its system, and a copy signed with a key made for the check alone, and thrown away after it, must pass the SDK's verification. Any fault stops the build. `-Game holdem` or `-Game spades` builds one game.
+Each package holds amd64 backends for Windows, Linux and macOS, the game's pages, the licence files, and a manifest that lists every file with its SHA-256 hash. The script then checks the package as the extension SDK will. The manifest must pass the SDK's validation, its inventory must match the files exactly, every backend must be an amd64 program for its system, and a copy signed with a key made for the check alone, and thrown away after it, must pass the SDK's verification. Any fault stops the build. `-Game holdem`, `-Game spades` or `-Game bridge` builds one game.
 
 The script stops before signing.
 
@@ -66,6 +68,10 @@ go run github.com/paulmooreparks/dinah-extension-go/cmd/dinah-extension zip ./di
 go run github.com/paulmooreparks/dinah-extension-go/cmd/dinah-extension sign ./dist/dinah-spades C:/private/publisher.private-key
 go run github.com/paulmooreparks/dinah-extension-go/cmd/dinah-extension verify ./dist/dinah-spades
 go run github.com/paulmooreparks/dinah-extension-go/cmd/dinah-extension zip ./dist/dinah-spades ./dist/dinah-spades.zip
+
+go run github.com/paulmooreparks/dinah-extension-go/cmd/dinah-extension sign ./dist/dinah-bridge C:/private/publisher.private-key
+go run github.com/paulmooreparks/dinah-extension-go/cmd/dinah-extension verify ./dist/dinah-bridge
+go run github.com/paulmooreparks/dinah-extension-go/cmd/dinah-extension zip ./dist/dinah-bridge ./dist/dinah-bridge.zip
 ```
 
 Signing adds the publisher's public key and the signature to the manifest and changes nothing else. Verify prints the extension's ID, version and publisher key fingerprint, and notes that the package installs only in a Dinah built with extension SDK 0.2.0 or later, because of the two permissions above. A zip is installed with `dinah ext install ./dist/dinah-holdem.zip`. Native extensions run under your account, so inspect the publisher key and the requested permissions before installing.

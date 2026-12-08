@@ -1,7 +1,7 @@
 # Builds each game's extension package directory, unsigned, and checks it.
 # The script stops before signing: the publisher's key is Paul's alone, and
 # the README gives the command he runs to sign a package.
-param([string[]]$Game = @('holdem', 'spades'), [string]$Out = (Join-Path $PSScriptRoot '../dist'))
+param([string[]]$Game = @('holdem', 'spades', 'bridge'), [string]$Out = (Join-Path $PSScriptRoot '../dist'))
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $Out = [IO.Path]::GetFullPath($Out)

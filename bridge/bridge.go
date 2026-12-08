@@ -75,9 +75,11 @@
 //     toward it, passed-out deals included, so that a table whose players
 //     always pass still ends. An ordinary game never reaches it.
 //
-// Partners may not describe their hands to each other (Pagat, "Partnership
-// agreement and conventions"). The model's prompt says so, and the
-// extension's description of a turn will repeat it.
+// Partners may not convey information to each other by talking, only by
+// their choice of calls and cards (Pagat, "Partnership agreement and
+// conventions"). The model's prompt says that partners may not describe or
+// hint at their hands in table talk, and every description of a turn
+// repeats it.
 package bridge
 
 import (
@@ -130,7 +132,9 @@ const prompt = "The game is Chicago bridge for four players, as Pagat.com descri
 	"Overtricks score 20 or 30 each undoubled, and doubled 100 each, or 200 vulnerable, and twice that redoubled. Making a doubled contract scores 50 more, and a redoubled one 100. A small slam scores 500, or 750 vulnerable, and a grand slam 1000, or 1500. " +
 	"A contract missed gives the defenders 50 an undertrick, or 100 vulnerable. Doubled, the first undertrick costs 100, the second and third 200 each and the rest 300 each, or vulnerable 200 and then 300 each; redoubled undertricks cost twice that. " +
 	"Trick points bid and made count toward game, and part scores carry from deal to deal. A side whose trick points reach 100 makes a game and scores 300, or 500 vulnerable, and both sides' part scores are then cleared. A part score made on the fourth deal that does not complete a game scores 100 more. " +
-	"After the fourth deal the side with the higher total wins. Talk at the table is part of the game, but partners may not describe their hands or signal to each other by talk; only bids and cards may carry information between partners."
+	"After the fourth deal the side with the higher total wins. " +
+	"Talk at the table is part of the game, but in Bridge partners may not describe their hands to each other in what they say, nor hint at them. " +
+	"The auction is the way to share information about a hand, and the cards you play may carry it too; nothing you say may."
 
 // Strain is a bid's denomination.
 type Strain int
