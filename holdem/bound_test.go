@@ -3,156 +3,266 @@ package holdem
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/paulmooreparks/dinah-games/engine"
 	"github.com/paulmooreparks/dinah-games/engine/enginetest"
 )
 
-// worstTableBytes is the documented bound on a saved Hold 'Em table, in
-// docs/design.md.
-const worstTableBytes = 512 << 10
+// The limits that bound a saved Hold 'Em table, as docs/design.md gives
+// them. The engine's own limits are mirrored here, so that a change to one
+// of them fails this test until the budget is looked at again.
+const (
+	seatsEver     = engine.MaxSeatsEver // 24
+	playersAtOnce = 6
+	talkLines     = engine.MaxTalkPerHand // 50
+	talkBytes     = engine.MaxTalk        // 200
+	nameBytes     = 40
+	bioBytes      = 400
+	textBytes     = 100 // a seat's provider and model
+	detailBytes   = 300 // the private detail of a move made for a seat
+	unitNames     = 8
+	unitBytes     = 32
+	capUnitBytes  = 40   // the usage cap's unit, checked by the backend
+	titleRunes    = 100  // the table's title, clipped by the backend
+	gameSettings  = 1024 // the game settings, checked by the backend
+	fallbackMoves = 30   // checks and folds, the only moves made for a seat
+	numberWidth   = 20   // the widest whole number JSON writes, with a sign
+)
 
-// TestTheLargestTableTheLimitsAllowFitsItsBound builds the largest saved
-// table the limits allow and saves it. Every text is at its longest and
-// made of a character JSON writes in six bytes. 24 seats have sat down,
-// six are at the table, and all the chips 24 buy-ins bring are in play.
-// The hand in progress is a raising war between the two big stacks played
-// by the rules, with the most talk and the most moves made for seats.
-func TestTheLargestTableTheLimitsAllowFitsItsBound(t *testing.T) {
-	text := func(n int) string { return strings.Repeat("<", n) }
-	rules := Rules{SmallBlind: 10, BigBlind: 20, StartingStack: MaxBuyIn * 20}
-	allChips := engine.MaxSeatsEver * rules.StartingStack
+// esc is a text of n characters that JSON writes in six bytes each.
+func esc(n int) string { return strings.Repeat("<", n) }
 
-	var seats []map[string]any
-	for i := 1; i <= engine.MaxSeatsEver; i++ {
-		seats = append(seats, map[string]any{"id": i, "kind": "model", "name": text(40), "bio": text(400),
-			"provider": text(100), "model": text(100), "left": i <= engine.MaxSeatsEver-6, "introduced": true, "moves": 99999, "faults": 99999})
+func size(t *testing.T, v any) int {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(raw)
+}
+
+// maxMoves is the most moves a hand can have. Every bet, raise or call
+// puts at least a big blind into the pot, apart from: at most six all-ins
+// for less than that (short raises or short calls, one per player), the
+// calls of a short raise's increment (at most five each), and the small
+// blind's completion of the big blind. All the chips in play are at most
+// 24 buy-ins of 100 big blinds. To those come at most 24 checks, one per
+// player and round, and 6 folds.
+func maxMoves() int {
+	return seatsEver*MaxBuyIn + 6 + 6*5 + 1 + playersAtOnce*4 + playersAtOnce
+}
+
+// budget adds up the largest each bounded part of a saved table can be.
+func budget(t *testing.T) (table, hand int, parts map[string]int) {
+	allChips := seatsEver * MaxBuyIn * MaxBlind
+	units := map[string]float64{}
+	for u := 0; u < unitNames; u++ {
+		units[fmt.Sprintf("%s%02d", esc(unitBytes-2), u)] = -math.MaxFloat64
+	}
+	stacks := map[engine.SeatID]int{}
+	for i := 1; i <= seatsEver; i++ {
+		stacks[engine.SeatID(i)] = allChips
+	}
+	gameState := size(t, holdemGame{Stacks: stacks, Button: seatsEver, Hands: math.MaxInt64})
+	seat := size(t, engine.Seat{ID: seatsEver, Kind: engine.ModelSeat, Name: esc(nameBytes), Bio: esc(bioBytes),
+		Provider: esc(textBytes), Model: esc(textBytes), Joining: true, Leaving: true, Left: true, Introduced: true,
+		Moves: math.MaxInt64, Faults: math.MaxInt64})
+	handName := strings.Repeat("x", 64)
+	var pots []holdemPot
+	var shown []holdemSeatView
+	ids := []engine.SeatID{19, 20, 21, 22, 23, 24}
+	for i := 0; i < playersAtOnce; i++ {
+		pots = append(pots, holdemPot{Amount: allChips, Winners: ids, Eligible: ids, Hand: handName})
+		shown = append(shown, holdemSeatView{Seat: seatsEver, Stack: allChips, Bet: allChips, Total: allChips, Folded: true, AllIn: true,
+			Cards: []string{"As", "Ks"}, HandName: handName})
+	}
+	summary, _ := json.Marshal(holdemSummary{Board: []string{"As", "Ks", "Qs", "Js", "Ts"}, Pots: pots, Shown: shown})
+	event := func(kind string, detail any, audience engine.Audience) engine.Event {
+		raw, _ := json.Marshal(detail)
+		return engine.Event{Kind: kind, Seat: seatsEver, Audience: audience, Detail: raw}
+	}
+	intro := event("introduce", map[string]string{"name": esc(nameBytes), "bio": esc(bioBytes)}, engine.Everyone)
+	say := event("say", map[string]string{"text": esc(talkBytes)}, engine.Everyone)
+	fallback := event("fallback", map[string]string{"move": "check", "reason": "answered with a move that is not allowed"}, engine.Everyone)
+	detail := event("fallback-detail", map[string]string{"detail": esc(detailBytes)}, engine.OnlySeats(seatsEver))
+	seedNote := event("seed", map[string]string{"seed": strings.Repeat("f", 64)}, engine.Everyone)
+	note := func(e engine.Event) int { return size(t, engine.Note{At: -maxMoves(), Event: e}) + 1 }
+	move := size(t, engine.RecordedMove{Seat: seatsEver, Hand: seatsEver, Move: engine.Move{Kind: "raise", Amount: allChips}, Fallback: true}) + 1
+	var seed engine.Seed
+	for i := range seed {
+		seed[i] = 255
+	}
+
+	parts = map[string]int{
+		"seats":     seatsEver * (seat + 1),
+		"standings": seatsEver * (size(t, engine.Standing{Seat: seatsEver, Score: allChips, Dealt: true}) + 1),
+		"game":      gameState,
+		"usage":     (2 + seatsEver + 2) * (size(t, units) + numberWidth + 4),
+		"recent":    3 * (size(t, engine.HandSummary{Number: math.MaxInt64, Summary: summary}) + 1),
+		"lobby":     playersAtOnce * (size(t, intro) + size(t, say) + 2),
+		"talkDue":   playersAtOnce * (numberWidth + 1),
+		"settings": size(t, engine.Settings{Pace: math.MaxInt64, TurnLimit: math.MaxInt64, UsageCapUnit: esc(capUnitBytes),
+			UsageCap: -math.MaxFloat64, TalkBetweenHands: true}),
+		"meta":            6*titleRunes + gameSettings + 200,
+		"hand: seed":      size(t, seed),
+		"hand: game":      gameState,
+		"hand: seats":     playersAtOnce * (numberWidth + 1),
+		"hand: moves":     maxMoves() * move,
+		"hand: talk":      talkLines * note(say),
+		"hand: fallback":  fallbackMoves * (note(fallback) + note(detail)),
+		"hand: lobby":     playersAtOnce * (note(intro) + note(say)),
+		"hand: seed note": note(seedNote),
+		"overhead":        4096, // the field names, brackets and the small fields
+	}
+	for _, v := range parts {
+		table += v
+	}
+	// A finished hand's document is the hand, its summary and its usage.
+	for k, v := range parts {
+		if strings.HasPrefix(k, "hand: ") {
+			hand += v
+		}
+	}
+	hand += size(t, summary) + size(t, units) + 4096
+	return table, hand, parts
+}
+
+// TestASavedTableIsBoundedWellUnderTheDocumentLimit adds up each part of a
+// saved table at its largest, and requires the sum, and that of a finished
+// hand's document, to be under Dinah's 1 MiB limit.
+func TestASavedTableIsBoundedWellUnderTheDocumentLimit(t *testing.T) {
+	table, hand, parts := budget(t)
+	for _, k := range []string{"seats", "standings", "game", "usage", "recent", "lobby", "talkDue", "settings", "meta",
+		"hand: seed", "hand: game", "hand: seats", "hand: moves", "hand: talk", "hand: fallback", "hand: lobby", "hand: seed note", "overhead"} {
+		t.Logf("%-16s %7d bytes", k, parts[k])
+	}
+	t.Logf("a table is at most %d bytes and a finished hand %d, against a limit of %d; a hand has at most %d moves", table, hand, 1<<20, maxMoves())
+	if table >= 1<<20 || hand >= 1<<20 {
+		t.Fatalf("the bound of %d bytes for a table, or %d for a hand, is not under 1 MiB", table, hand)
+	}
+}
+
+// TestTheFullestTableFitsItsBudget builds a table with every bounded part
+// filled to its largest, the hand in progress being a raising war between
+// the two biggest stacks played by the rules at the largest blinds, saves
+// it, and checks that it fits the budget.
+func TestTheFullestTableFitsItsBudget(t *testing.T) {
+	table, _, _ := budget(t)
+	rules := Rules{SmallBlind: MaxBlind, BigBlind: MaxBlind, StartingStack: MaxBuyIn * MaxBlind}
+	allChips := seatsEver * rules.StartingStack
+
+	var seats []engine.Seat
+	for i := 1; i <= seatsEver; i++ {
+		seats = append(seats, engine.Seat{ID: engine.SeatID(i), Kind: engine.ModelSeat, Name: esc(nameBytes), Bio: esc(bioBytes),
+			Provider: esc(textBytes), Model: esc(textBytes), Left: i <= seatsEver-playersAtOnce, Introduced: true,
+			Moves: math.MaxInt64, Faults: math.MaxInt64})
 	}
 	active := []engine.SeatID{19, 20, 21, 22, 23, 24}
 	big := (allChips - 4*rules.BigBlind) / 2
-	stacks := map[engine.SeatID]int{19: big, 20: big, 21: 20, 22: 20, 23: 20, 24: 20}
-	for i := 1; i <= 18; i++ {
+	stacks := map[engine.SeatID]int{19: big, 20: big, 21: rules.BigBlind, 22: rules.BigBlind, 23: rules.BigBlind, 24: rules.BigBlind}
+	for i := 1; i <= seatsEver-playersAtOnce; i++ {
 		stacks[engine.SeatID(i)] = 0
 	}
-	game, _ := json.Marshal(holdemGame{Stacks: stacks, Button: 18, Hands: 9999})
+	game, _ := json.Marshal(holdemGame{Stacks: stacks, Button: 18, Hands: math.MaxInt32})
 
-	// The hand in progress: the big stacks raise by the least they may
-	// until one is all in, and the others fold.
 	var seed engine.Seed
 	hand, _, err := rules.Deal(game, active, seed)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec := engine.HandRecord{Number: 10000, Seed: seed, GameBefore: game, Seats: active}
-	talk := func(at int, seat engine.SeatID) engine.Note {
-		said, _ := json.Marshal(map[string]string{"text": text(engine.MaxTalk)})
-		return engine.Note{At: at, Event: engine.Event{Kind: "say", Seat: seat, Audience: engine.Everyone, Detail: said}}
+	rec := engine.HandRecord{Number: math.MaxInt32, Seed: seed, GameBefore: game, Seats: active}
+	event := func(kind string, seat engine.SeatID, detail any, audience engine.Audience) engine.Event {
+		raw, _ := json.Marshal(detail)
+		return engine.Event{Kind: kind, Seat: seat, Audience: audience, Detail: raw}
 	}
-	for i, s := range active {
-		intro, _ := json.Marshal(map[string]string{"name": text(40), "bio": text(400)})
-		rec.Notes = append(rec.Notes, engine.Note{At: -1, Event: engine.Event{Kind: "introduce", Seat: s, Audience: engine.Everyone, Detail: intro}}, talk(-1, active[i]))
+	var lobby []engine.Event
+	for _, s := range active {
+		intro := event("introduce", s, map[string]string{"name": esc(nameBytes), "bio": esc(bioBytes)}, engine.Everyone)
+		say := event("say", s, map[string]string{"text": esc(talkBytes)}, engine.Everyone)
+		lobby = append(lobby, intro, say)
+		rec.Notes = append(rec.Notes, engine.Note{At: -1, Event: intro}, engine.Note{At: -1, Event: say})
 	}
-	fallbacks := 0
-	for {
-		turns := hand.Turns()
-		if len(turns) == 0 {
-			break
-		}
-		turn := turns[0]
+	for len(hand.Turns()) > 0 {
+		turn := hand.Turns()[0]
 		var m engine.Move
 		for _, o := range turn.Options {
-			switch {
-			case (turn.Seat == 19 || turn.Seat == 20) && o.Ranged() && o.Min < o.Max:
+			if (turn.Seat == 19 || turn.Seat == 20) && o.Ranged() && o.Min < o.Max {
 				m = engine.Move{Kind: o.Kind, Amount: o.Min}
-			case m.Kind == "" && o.Kind == "call" && (turn.Seat == 19 || turn.Seat == 20):
-				m = engine.Move{Kind: "call"}
 			}
 		}
 		if m.Kind == "" {
 			m = hand.Fallback(turn)
 		}
-		at := len(rec.Moves)
-		if m.Kind == "check" || m.Kind == "fold" {
-			if fallbacks < 30 {
-				fallbacks++
-				pub, _ := json.Marshal(map[string]string{"move": m.Kind, "reason": "answered with a move that is not allowed"})
-				priv, _ := json.Marshal(map[string]string{"detail": text(300)})
-				rec.Notes = append(rec.Notes,
-					engine.Note{At: at, Event: engine.Event{Kind: "fallback", Seat: turn.Seat, Audience: engine.Everyone, Detail: pub}},
-					engine.Note{At: at, Event: engine.Event{Kind: "fallback-detail", Seat: turn.Seat, Audience: engine.OnlySeats(turn.Seat), Detail: priv}})
-			}
-		}
-		if len(rec.Notes) < 2*6+engine.MaxTalkPerHand {
-			rec.Notes = append(rec.Notes, talk(at, turn.Seat))
-		}
 		if _, err := hand.Apply(turn, m); err != nil {
 			t.Fatal(err)
 		}
 		rec.Moves = append(rec.Moves, engine.RecordedMove{Seat: turn.Seat, Hand: turn.Hand, Move: m})
-		if len(hand.Turns()) == 0 || (turn.Seat == 19 || turn.Seat == 20) && m.Kind == "call" {
-			break
+		if m.Kind == "fold" || len(hand.Turns()) == 0 {
+			if len(hand.Turns()) == 0 {
+				rec.Moves = rec.Moves[:len(rec.Moves)-1] // leave the hand in progress
+			}
+			if m.Kind != "fold" {
+				break
+			}
 		}
 	}
-	// Leave the hand in progress, one move short of its end.
-	if len(hand.Turns()) == 0 {
-		rec.Moves = rec.Moves[:len(rec.Moves)-1]
+	for i := 0; i < talkLines; i++ {
+		rec.Notes = append(rec.Notes, engine.Note{At: i % len(rec.Moves), Event: event("say", 19, map[string]string{"text": esc(talkBytes)}, engine.Everyone)})
+	}
+	for i := 0; i < fallbackMoves; i++ {
+		at := i % len(rec.Moves)
+		rec.Notes = append(rec.Notes,
+			engine.Note{At: at, Event: event("fallback", 21, map[string]string{"move": "check", "reason": "answered with a move that is not allowed"}, engine.Everyone)},
+			engine.Note{At: at, Event: event("fallback-detail", 21, map[string]string{"detail": esc(detailBytes)}, engine.OnlySeats(21))})
 	}
 
 	units := map[string]float64{}
-	for u := 0; u < 8; u++ {
-		units[fmt.Sprintf("%032d", u)] = 1e15
+	for u := 0; u < unitNames; u++ {
+		units[fmt.Sprintf("%s%02d", esc(unitBytes-2), u)] = -math.MaxFloat64
 	}
 	usageSeats := map[string]any{}
-	for i := 1; i <= engine.MaxSeatsEver; i++ {
+	for i := 1; i <= seatsEver; i++ {
 		usageSeats[fmt.Sprint(i)] = units
 	}
-	summary, _ := json.Marshal(map[string]any{"board": []string{"As", "Ks", "Qs", "Js", "Ts"}, "pots": make([]holdemPot, 6), "shown": make([]holdemSeatView, 6)})
-	var lobby []engine.Event
-	for _, s := range active {
-		intro, _ := json.Marshal(map[string]string{"name": text(40), "bio": text(400)})
-		said, _ := json.Marshal(map[string]string{"text": text(engine.MaxTalk)})
-		lobby = append(lobby, engine.Event{Kind: "introduce", Seat: s, Audience: engine.Everyone, Detail: intro},
-			engine.Event{Kind: "say", Seat: s, Audience: engine.Everyone, Detail: said})
+	handName := strings.Repeat("x", 64)
+	var pots []holdemPot
+	var shown []holdemSeatView
+	for i := 0; i < playersAtOnce; i++ {
+		pots = append(pots, holdemPot{Amount: allChips, Winners: active, Eligible: active, Hand: handName})
+		shown = append(shown, holdemSeatView{Seat: 24, Stack: allChips, Bet: allChips, Total: allChips, Folded: true, AllIn: true, Cards: []string{"As", "Ks"}, HandName: handName})
 	}
+	summary, _ := json.Marshal(holdemSummary{Board: []string{"As", "Ks", "Qs", "Js", "Ts"}, Pots: pots, Shown: shown})
+	standings := make([]engine.Standing, seatsEver)
+	for i := range standings {
+		standings[i] = engine.Standing{Seat: engine.SeatID(i + 1), Score: allChips, Dealt: true}
+	}
+	meta, _ := json.Marshal(map[string]any{"title": esc(titleRunes), "created": time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC),
+		"game": json.RawMessage(`{"smallBlind":` + fmt.Sprint(MaxBlind) + `,"bigBlind":` + fmt.Sprint(MaxBlind) + `,"startingStack":` + fmt.Sprint(rules.StartingStack) + strings.Repeat(" ", 0) + `}`)})
 	doc, _ := json.Marshal(map[string]any{
-		"settings": map[string]any{"usageCapUnit": text(40), "usageCap": 1e15},
-		"seats":    seats, "status": "playing", "game": json.RawMessage(game),
-		"standings": make([]engine.Standing, engine.MaxSeatsEver),
-		"hands":     10000, "first": 9001,
-		"recent": []engine.HandSummary{{Number: 9997, Summary: summary}, {Number: 9998, Summary: summary}, {Number: 9999, Summary: summary}},
-		"meta":   map[string]any{"title": text(100), "created": "2026-12-09T00:00:00Z", "game": map[string]int{"smallBlind": 10, "bigBlind": 20, "startingStack": rules.StartingStack}},
-		"lobby":  lobby, "talkDue": active, "current": rec,
-		"usage": map[string]any{"game": units, "seats": usageSeats, "hands": map[string]any{"10000": units}},
+		"settings": engine.Settings{Pace: math.MaxInt64, TurnLimit: math.MaxInt64, UsageCapUnit: esc(capUnitBytes), UsageCap: -math.MaxFloat64, TalkBetweenHands: true},
+		"seats":    seats, "status": "playing", "game": json.RawMessage(game), "standings": standings,
+		"hands": math.MaxInt32, "played": time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC),
+		"recent": []engine.HandSummary{{Number: math.MaxInt64, Summary: summary}, {Number: math.MaxInt64, Summary: summary}, {Number: math.MaxInt64, Summary: summary}},
+		"meta":   json.RawMessage(meta), "lobby": lobby, "talkDue": active, "current": rec,
+		"usage": map[string]any{"game": units, "seats": usageSeats, "hands": map[string]any{"2147483647": units, "2147483646": units}},
 	})
 
 	data := enginetest.NewMemData()
-	data.Save(bg, engine.TableKey("big"), doc)
-	tb, err := engine.OpenTable(bg, data, "big", rules, enginetest.SeedSource(1))
+	data.Save(bg, engine.TableKey("full"), doc)
+	tb, err := engine.OpenTable(bg, data, "full", rules, enginetest.SeedSource(1))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := tb.Pause(bg, true); err != nil { // one real save
 		t.Fatal(err)
 	}
-	saved, _ := data.Load(bg, engine.TableKey("big"))
-	// The raising war above stops short of the most moves a hand can have.
-	// Every bet, raise or call puts at least a big blind into the pot, save
-	// the calls of the at most six short all-ins and those all-ins, so a
-	// hand has at most allChips/bigBlind such moves, 36 more for the short
-	// all-ins and their calls, and at most 24 checks and 6 folds. Each move
-	// it did not reach is counted at the size of the longest it made.
-	maxMoves := allChips/rules.BigBlind + 36 + 24 + 6
-	longest := 0
-	for _, m := range rec.Moves {
-		raw, _ := json.Marshal(m)
-		longest = max(longest, len(raw)+1)
-	}
-	worst := len(saved) + (maxMoves-len(rec.Moves))*longest
-	t.Logf("%d moves in the hand of at most %d; the table saves as %d bytes, at most %d with every move, against a bound of %d",
-		len(rec.Moves), maxMoves, len(saved), worst, worstTableBytes)
-	if worst > worstTableBytes {
-		t.Fatalf("the largest table is %d bytes, over its bound of %d", worst, worstTableBytes)
+	saved, _ := data.Load(bg, engine.TableKey("full"))
+	t.Logf("the fullest table, with a hand of %d moves, saves as %d bytes, against a budget of %d", len(rec.Moves), len(saved), table)
+	if len(saved) > table {
+		t.Fatalf("the fullest table is %d bytes, over its budget of %d", len(saved), table)
 	}
 }

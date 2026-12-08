@@ -285,10 +285,12 @@ func (d *MemData) Count() int {
 // History loads every finished hand a table still keeps, oldest first.
 func History(t testing.TB, tb *engine.Table) []engine.HandRecord {
 	t.Helper()
-	first, last := tb.Stored()
 	var out []engine.HandRecord
-	for n := first; first > 0 && n <= last; n++ {
+	for n := 1; n <= tb.Finished(); n++ {
 		rec, err := tb.HandRecord(context.Background(), n)
+		if errors.Is(err, engine.ErrPruned) {
+			continue
+		}
 		if err != nil {
 			t.Fatal(err)
 		}

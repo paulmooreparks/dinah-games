@@ -50,10 +50,14 @@ func Rules(raw json.RawMessage) (engine.Rules, error) {
 			s.StartingStack = in.StartingStack
 		}
 	}
-	if s.SmallBlind < 1 || s.BigBlind < s.SmallBlind || s.StartingStack < s.BigBlind || s.StartingStack > holdem.MaxBuyIn*s.BigBlind {
-		return nil, fmt.Errorf("the small blind must be at least 1, the big blind at least the small one, and the starting stack from one to %d big blinds", holdem.MaxBuyIn)
+	r := holdem.Rules{SmallBlind: s.SmallBlind, BigBlind: s.BigBlind, StartingStack: s.StartingStack}
+	if err := r.Check(); err != nil {
+		return nil, err
 	}
-	return holdem.Rules{SmallBlind: s.SmallBlind, BigBlind: s.BigBlind, StartingStack: s.StartingStack}, nil
+	if s.StartingStack < s.BigBlind {
+		return nil, fmt.Errorf("the starting stack must be at least the big blind")
+	}
+	return r, nil
 }
 
 // Game is Hold 'Em for the shared backend.
@@ -88,7 +92,7 @@ var actions = []struct {
 }{
 	{"models", "Models", "Lists the person's configured models that can play.", `{"type":"object","additionalProperties":false}`, sdk.EffectRead},
 	{"tables", "Tables", "Lists the Hold 'Em tables, newest first.", `{"type":"object","additionalProperties":false}`, sdk.EffectRead},
-	{"new-table", "New table", "Opens a new table with its seats and settings, and starts play.", `{"type":"object","additionalProperties":false,"required":["title","seats"],"properties":{"title":{"type":"string","maxLength":100},"settings":{"type":"object","additionalProperties":false,"properties":{"turnSeconds":{"type":"integer","minimum":0,"maximum":600},"paceMs":{"type":"integer","minimum":0,"maximum":60000},"usageCap":{"type":"number","minimum":0},"usageCapUnit":{"type":"string","maxLength":40},"talkBetweenHands":{"type":"boolean"}}},"game":{"type":"object","additionalProperties":false,"properties":{"smallBlind":{"type":"integer","minimum":1},"bigBlind":{"type":"integer","minimum":1},"startingStack":{"type":"integer","minimum":1}}},"seats":{"type":"array","minItems":2,"maxItems":6,"items":` + seat + `}}}`, sdk.EffectNetwork},
+	{"new-table", "New table", "Opens a new table with its seats and settings, and starts play.", `{"type":"object","additionalProperties":false,"required":["title","seats"],"properties":{"title":{"type":"string","maxLength":100},"settings":{"type":"object","additionalProperties":false,"properties":{"turnSeconds":{"type":"integer","minimum":0,"maximum":600},"paceMs":{"type":"integer","minimum":0,"maximum":60000},"usageCap":{"type":"number","minimum":0},"usageCapUnit":{"type":"string","maxLength":40},"talkBetweenHands":{"type":"boolean"}}},"game":{"type":"object","additionalProperties":false,"properties":{"smallBlind":{"type":"integer","minimum":1,"maximum":1000000},"bigBlind":{"type":"integer","minimum":1,"maximum":1000000},"startingStack":{"type":"integer","minimum":1,"maximum":100000000}}},"seats":{"type":"array","minItems":2,"maxItems":6,"items":` + seat + `}}}`, sdk.EffectNetwork},
 	{"open", "Open table", "Returns a table as its owner may see it.", `{"type":"object","additionalProperties":false,"required":["table"],"properties":{` + tableRef + `}}`, sdk.EffectRead},
 	{"play", "Play", "Starts or resumes play at a paused table. The window then calls advance, which asks the models for their moves.", `{"type":"object","additionalProperties":false,"required":["table"],"properties":{` + tableRef + `}}`, sdk.EffectNetwork},
 	{"advance", "Advance", "Makes one step of play: deals, asks one model seat for its move, introduction or talk, or ends a hand. Asking a model spends the person's provider usage.", `{"type":"object","additionalProperties":false,"required":["table"],"properties":{` + tableRef + `}}`, sdk.EffectNetwork},

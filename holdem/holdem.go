@@ -16,6 +16,27 @@ import (
 // bounds the moves in a hand, and with them the size of a saved table.
 const MaxBuyIn = 100
 
+// MaxBlind is the largest big blind. With MaxBuyIn and the 24 seats a
+// table may have in all, every amount in play stays below 2.4 billion,
+// far inside the whole numbers a JavaScript double holds exactly (2^53),
+// which is how a window reads them.
+const MaxBlind = 1_000_000
+
+// Check checks the rules' blinds and starting stack against the limits.
+func (r Rules) Check() error { return checkSettings(r.SmallBlind, r.BigBlind, r.StartingStack) }
+
+// checkSettings checks the blinds and the starting stack before any
+// arithmetic is done with them.
+func checkSettings(smallBlind, bigBlind, startingStack int) error {
+	if smallBlind < 1 || bigBlind < smallBlind || bigBlind > MaxBlind {
+		return fmt.Errorf("the blinds must be whole numbers from 1 to %d, the small blind at most the big blind", MaxBlind)
+	}
+	if startingStack < 1 || startingStack > MaxBuyIn*bigBlind {
+		return fmt.Errorf("the starting stack must be from 1 to %d big blinds", MaxBuyIn)
+	}
+	return nil
+}
+
 // Rules is No-Limit Texas Hold 'Em for two to six seats.
 type Rules struct {
 	SmallBlind    int
@@ -42,8 +63,8 @@ func (Rules) Prompt() string {
 // Deal starts a hand. A seat new to the game sits down with the starting
 // stack, and a seat with no chips is not dealt in.
 func (r Rules) Deal(game json.RawMessage, seats []engine.SeatID, seed engine.Seed) (engine.Hand, []engine.Event, error) {
-	if r.SmallBlind < 1 || r.BigBlind < r.SmallBlind || r.StartingStack < 1 || r.StartingStack > MaxBuyIn*r.BigBlind {
-		return nil, nil, fmt.Errorf("the blinds or the starting stack are wrong: a starting stack is at most %d big blinds", MaxBuyIn)
+	if err := checkSettings(r.SmallBlind, r.BigBlind, r.StartingStack); err != nil {
+		return nil, nil, err
 	}
 	state := holdemGame{Stacks: map[engine.SeatID]int{}}
 	if len(game) > 0 {
@@ -52,6 +73,13 @@ func (r Rules) Deal(game json.RawMessage, seats []engine.SeatID, seed engine.See
 		}
 		if state.Stacks == nil {
 			state.Stacks = map[engine.SeatID]int{}
+		}
+		// The carried stacks come from a saved document; no stack can be
+		// more than all the chips the table's seats could have brought.
+		for _, c := range state.Stacks {
+			if c < 0 || c > engine.MaxSeatsEver*r.StartingStack {
+				return nil, nil, fmt.Errorf("reading the game: a stack of %d is out of range", c)
+			}
 		}
 	}
 	var players []seatChips

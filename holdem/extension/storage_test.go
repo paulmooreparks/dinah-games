@@ -2,6 +2,7 @@ package extension
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -13,9 +14,11 @@ import (
 
 const twoModels = `[{"kind": "model", "provider": "prov", "model": "small"}, {"kind": "model", "provider": "prov", "model": "small"}]`
 
-// agree checks that the stored documents and the tables say the same: after
-// reconciliation, every hand document belongs to a table that keeps it, and
-// every hand a table keeps has its document.
+// agree reconciles, then checks from first principles that the stored
+// documents are what the tables allow: a hand document only for a table
+// that exists, numbered from 1 to the table's last finished hand, or the
+// hand in progress while it is in progress. It reads each table's own
+// document for that, not the engine's helper.
 func agree(t *testing.T, b *backend.Backend, d *standInDinah) {
 	t.Helper()
 	if err := b.Reconcile(bg, d.host()); err != nil {
@@ -27,33 +30,41 @@ func agree(t *testing.T, b *backend.Backend, d *standInDinah) {
 		docs[k] = v
 	}
 	d.mu.Unlock()
-	tables := map[string]engine.TableInfo{}
+	type saved struct {
+		Hands   int              `json:"hands"`
+		Current *json.RawMessage `json:"current"`
+	}
+	tables := map[string]saved{}
 	for name, raw := range docs {
-		if id, hand, ok := engine.ParseKey(name); ok && hand == 0 {
-			info, err := engine.Peek(raw)
-			if err != nil {
+		if id, ok := strings.CutPrefix(name, "table-"); ok {
+			var s saved
+			if err := json.Unmarshal(raw, &s); err != nil {
 				t.Fatal(err)
 			}
-			tables[id] = info
+			tables[id] = s
 		}
 	}
 	for name := range docs {
-		id, hand, ok := engine.ParseKey(name)
+		if strings.HasPrefix(name, "table-") {
+			continue
+		}
+		rest, ok := strings.CutPrefix(name, "hand-")
 		if !ok {
 			t.Fatalf("an unknown document %s", name)
 		}
-		if hand == 0 {
-			continue
+		k := strings.LastIndexByte(rest, '-')
+		var n int
+		fmt.Sscan(rest[k+1:], &n)
+		s, found := tables[rest[:k]]
+		if !found {
+			t.Fatalf("%s is stored and its table is not", name)
 		}
-		if info, found := tables[id]; !found || !info.Keeps(hand) {
-			t.Fatalf("%s is stored, and no table refers to it", name)
+		finished := s.Hands
+		if s.Current != nil {
+			finished--
 		}
-	}
-	for id, info := range tables {
-		for h := info.First; info.First > 0 && h <= info.Finished; h++ {
-			if _, ok := docs[engine.HandKey(id, h)]; !ok {
-				t.Fatalf("table %s keeps hand %d, and its document is missing", id, h)
-			}
+		if !(n >= 1 && n <= finished) && !(s.Current != nil && n == s.Hands) {
+			t.Fatalf("%s is stored, and table %s has finished %d hands and %v one in progress", name, rest[:k], finished, s.Current != nil)
 		}
 	}
 }
@@ -289,4 +300,175 @@ func TestHandsFinishingTogetherAtTheLimit(t *testing.T) {
 		}
 		agree(t, b, dinah)
 	}
+}
+
+// TestAStrayHandDocumentIsDeleted covers the review's leak: a document for
+// a hand that is not in progress, past a table's last finished hand, and
+// one for a table that does not exist. Reconciling deletes both, and a
+// finished hand whose deletion failed during pruning is deleted by the
+// next pruning.
+func TestAStrayHandDocumentIsDeleted(t *testing.T) {
+	dinah := newStandInDinah(t)
+	b := backend.New(Game, seeds())
+	id := do(t, b, dinah, "new-table", `{"title": "T", "seats": `+twoModels+`}`)["table"].(string)
+	untilHandOverDue(t, b, dinah, id)
+	do(t, b, dinah, "advance", `{"table": "`+id+`"}`) // hand 1 ends; no hand is in progress
+	dinah.docs[engine.HandKey(id, 2)] = []byte(`{}`)
+	dinah.docs[engine.HandKey("000000000000000000000000", 1)] = []byte(`{}`)
+	agree(t, b, dinah)
+	for _, name := range []string{engine.HandKey(id, 2), engine.HandKey("000000000000000000000000", 1)} {
+		if _, ok := dinah.docs[name]; ok {
+			t.Fatalf("%s was not deleted", name)
+		}
+	}
+	dinah.fail = func(op, name string) (bool, bool) { return op == "delete", false }
+	if n, _ := b.Prune(bg, dinah.host(), 5); n != 0 {
+		t.Fatalf("%d deleted while deletes fail", n)
+	}
+	dinah.fail = nil
+	if _, ok := dinah.docs[engine.HandKey(id, 1)]; !ok {
+		t.Fatal("a hand whose deletion failed is gone")
+	}
+	agree(t, b, dinah)
+	if n, _ := b.Prune(bg, dinah.host(), 5); n != 1 {
+		t.Fatalf("the next pruning deleted %d", n)
+	}
+	if _, ok := dinah.docs[engine.HandKey(id, 1)]; ok {
+		t.Fatal("the next pruning left the hand")
+	}
+	if _, err := b.Hand(bg, dinah.host(), id, 1); !errors.Is(err, engine.ErrPruned) {
+		t.Fatalf("the pruned hand reads as %v", err)
+	}
+}
+
+// TestNoModelIsAskedWhileTheWriteLockIsHeld plays two tables to many hands
+// in a small store, so that tables are made and hands written and pruned,
+// and fails if a model is ever asked while the write lock is held. One
+// caller plays, so the lock can only be its own.
+func TestNoModelIsAskedWhileTheWriteLockIsHeld(t *testing.T) {
+	dinah := newStandInDinah(t)
+	dinah.limit = 10
+	b := backend.New(Game, seeds())
+	b.MaxDocuments = 10
+	asks := 0
+	dinah.asked = func() {
+		asks++
+		if b.WriteLocked() {
+			t.Error("a model was asked while the write lock was held")
+		}
+	}
+	seats := `{"title": "T", "settings": {"talkBetweenHands": true}, "seats": ` + twoModels + `}`
+	ids := []string{do(t, b, dinah, "new-table", seats)["table"].(string), do(t, b, dinah, "new-table", seats)["table"].(string)}
+	for i := 0; i < 400; i++ {
+		do(t, b, dinah, "advance", `{"table": "`+ids[i%2]+`"}`)
+	}
+	if asks == 0 {
+		t.Fatal("no model was asked")
+	}
+	agree(t, b, dinah)
+}
+
+// TestACreationWaitsForAnotherInProgress holds one caller inside the write
+// lock, while it writes a finished hand's document, and starts two more: a
+// step on the same table and a new table. Neither may create a document
+// until the first has written, and all three then succeed.
+func TestACreationWaitsForAnotherInProgress(t *testing.T) {
+	dinah := newStandInDinah(t)
+	b := backend.New(Game, seeds())
+	id := do(t, b, dinah, "new-table", `{"title": "T", "seats": `+twoModels+`}`)["table"].(string)
+	untilHandOverDue(t, b, dinah, id)
+	dinah.limit = len(dinah.docs) + 1
+	b.MaxDocuments = dinah.limit
+	held, release := make(chan struct{}), make(chan struct{})
+	var once, freed sync.Once
+	free := func() { freed.Do(func() { close(release) }) }
+	t.Cleanup(free) // a failing test must not leave the host holding a caller
+	var mu sync.Mutex
+	var order []string
+	dinah.before = func(tool, op, name string) {
+		if tool != "host.data" || op != "write" {
+			return
+		}
+		if strings.HasPrefix(name, "hand-") {
+			once.Do(func() { close(held); <-release })
+		}
+		mu.Lock()
+		order = append(order, name)
+		mu.Unlock()
+	}
+	first := make(chan error, 1)
+	go func() {
+		_, err := b.Do(bg, dinah.host(), "advance", json.RawMessage(`{"table": "`+id+`"}`))
+		first <- err
+	}()
+	<-held
+	if !b.WriteLocked() {
+		t.Fatal("a finished hand is being written without the write lock")
+	}
+	same, other := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := b.Do(bg, dinah.host(), "advance", json.RawMessage(`{"table": "`+id+`"}`))
+		same <- err
+	}()
+	go func() {
+		_, err := b.Do(bg, dinah.host(), "new-table", json.RawMessage(`{"title": "U", "seats": `+twoModels+`}`))
+		other <- err
+	}()
+	mu.Lock()
+	early := len(order)
+	mu.Unlock()
+	if early != 0 {
+		t.Fatalf("documents were written while another creation held the lock: %v", order)
+	}
+	free()
+	for _, ch := range []chan error{first, same, other} {
+		if err := <-ch; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(order) < 2 || !strings.HasPrefix(order[0], "hand-") {
+		t.Fatalf("the writes happened in the order %v", order)
+	}
+	if len(dinah.docs) > dinah.limit {
+		t.Fatalf("%d documents in a store of %d", len(dinah.docs), dinah.limit)
+	}
+	agree(t, b, dinah)
+}
+
+// TestAStepThatCreatesNothingDoesNotWaitForTheLock holds the write lock in
+// one table's finished-hand write and checks that a model's move at another
+// table goes ahead, asking its model, while the lock is held elsewhere.
+func TestAStepThatCreatesNothingDoesNotWaitForTheLock(t *testing.T) {
+	dinah := newStandInDinah(t)
+	b := backend.New(Game, seeds())
+	a := do(t, b, dinah, "new-table", `{"title": "A", "seats": `+twoModels+`}`)["table"].(string)
+	c := do(t, b, dinah, "new-table", `{"title": "C", "seats": `+twoModels+`}`)["table"].(string)
+	untilHandOverDue(t, b, dinah, a)
+	for i := 0; i < 3; i++ {
+		do(t, b, dinah, "advance", `{"table": "`+c+`"}`) // introductions and the deal
+	}
+	held, release := make(chan struct{}), make(chan struct{})
+	var once, freed sync.Once
+	free := func() { freed.Do(func() { close(release) }) }
+	t.Cleanup(free) // a failing test must not leave the host holding a caller
+	dinah.before = func(tool, op, name string) {
+		if tool == "host.data" && op == "write" && strings.HasPrefix(name, "hand-"+a) {
+			once.Do(func() { close(held); <-release })
+		}
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := b.Do(bg, dinah.host(), "advance", json.RawMessage(`{"table": "`+a+`"}`))
+		done <- err
+	}()
+	<-held
+	out := do(t, b, dinah, "advance", `{"table": "`+c+`"}`)
+	if kind := out["step"].(map[string]any)["kind"]; kind != "moved" && kind != "introduced" {
+		t.Fatalf("the other table's step was %v", kind)
+	}
+	free()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	agree(t, b, dinah)
 }

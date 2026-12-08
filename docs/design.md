@@ -96,11 +96,13 @@ Every game's extension shares one backend, which serves the actions models, tabl
 
 The actions are offered to agents as well as to the window, so each declares an effect level. An action that can ask a model (new-table, play and advance) is network, because it spends the person's provider usage, and Dinah asks the person before an agent runs it. The read-only actions (models, tables and open) are read, and the rest are local.
 
-The stored documents are the only record of what is stored. Dinah keeps at most 1,000 private documents of at most 1 MiB for an extension. The documents named `table-<id>` are the tables, and those named `hand-<id>-<n>` are their finished hands; there is no separate index. A table's own document holds its owner's record (title, creation time and game settings), the game state, the hand in progress and the range of finished hands it keeps. A finished hand is written once, under its own name, before the table that records its end is saved, so a retry after a failed table save writes over the same document. A new table is checked whole, then written once, so a failure leaves a whole table or nothing.
+The stored documents are the only record of what is stored. Dinah keeps at most 1,000 private documents of at most 1 MiB for an extension. The documents named `table-<id>` are the tables, and those named `hand-<id>-<n>` are their finished hands; there is no index, and a table keeps no list of its hands. A finished hand is kept for as long as its document exists, and a hand whose document is gone reads as pruned. A table's own document holds its owner's record (title, creation time and game settings), the game state and the hand in progress. A finished hand is written once, under its own name, before the table that records its end is saved, so a retry after a failed table save writes over the same document.
 
-Every write that can create a document runs under one lock in the backend, which covers the check for room, any pruning and the write itself; a write over an existing document needs no room. When the store is full, the backend starts from the host's list of documents, deletes every hand document no table refers to, and then drops the oldest finished hands of the least recently played table first, then of the next. It never drops a table's own document or a hand in progress. A deletion that fails is found again at the next decision, and a dropped hand reads as pruned.
+The backend guards the store where a document is created. Every save goes through its data port, and a save to a name that may not exist yet takes one write lock, checks for room, prunes if it must, writes and lets go; a save over an existing document needs no room. A model is never asked while the lock is held, since only a save takes it. A new table is checked whole, then written once, so a failure leaves a whole table or nothing.
 
-A hand is stored compactly, as its seed, its moves and the table's own notes (talk, moves the table made for a seat, introductions and the seed), and its log is worked out again by replaying the rules. Limits set when a table is made bound a saved table, and Table 1 gives them.
+When the store is full, the backend starts from the host's list of documents. It deletes every hand document no table refers to: one whose table does not exist, or one numbered past a table's last finished hand, apart from the hand in progress while it is in progress. It then deletes the oldest finished hands of the least recently played table, then of the next. It never deletes a table's own document or a hand in progress. A deletion that fails leaves a hand that is still kept, and the next pruning deletes it.
+
+A hand is stored compactly, as its seed, its moves and the table's own notes (talk, moves the table made for a seat, introductions and the seed), and its log is worked out again by replaying the rules. Limits set when a table is made bound a saved table (Table 1).
 
 **Table 1** *Limits That Bound a Saved Table*
 
@@ -108,15 +110,19 @@ A hand is stored compactly, as its seed, its moves and the table's own notes (ta
 |---|---|
 | Players at once (Hold 'Em) | 6 |
 | Seats in all, those who left included | 24 |
-| Starting stack (Hold 'Em) | 100 big blinds |
+| Blinds (Hold 'Em) | whole numbers from 1 to 1,000,000, the small at most the big |
+| Starting stack (Hold 'Em) | from 1 to 100 big blinds |
 | Lines of talk kept per hand | 50, of at most 200 bytes |
 | A seat's name, bio, provider and model | 40, 400, 100 and 100 bytes |
 | Private detail of a move made for a seat | 300 bytes |
 | Usage units counted | 8, of at most 32 bytes |
+| Title and game settings of a table | 100 characters and 1,024 bytes |
 
-*Note.* JSON can write a character in six bytes, and the bound allows for it.
+*Note.* JSON can write a character in six bytes, and the budget allows for it. With these limits every amount in play stays below 2.4 billion, so the window's JavaScript, which reads numbers as doubles, reads every amount exactly.
 
-Every bet, raise or call in Hold 'Em puts at least a big blind into the pot, apart from at most six short all-ins and their calls. With 24 buy-ins of 100 big blinds at most in play, a hand has at most 2,400 such moves, 36 more for the short all-ins and their calls, and 30 checks and folds, 2,466 in all. A test builds the largest table these limits allow, with every text at its longest in six-byte characters, and saves it. It measures 294 KB with a 1,200-move hand, and counting the remaining moves at the size of the longest gives at most 372 KB, about a third of the 1 MiB limit. A finished hand's document is smaller than the table that held it. These limits are what keep a table within Dinah's document limit; nothing is trimmed to make a table fit.
+Every bet, raise or call in Hold 'Em puts at least a big blind into the pot, with three kinds of exception: at most six all-ins for less (short raises or short calls, one per player), the calls of a short raise's increment (at most five each), and the small blind's completion of the big blind. With at most 24 buy-ins of 100 big blinds in play, a hand has at most 2,400 moves of a big blind or more, 37 of the exceptions, 24 checks and 6 folds, 2,467 in all. Only checks and folds are made for a seat, so a hand has at most 30 of those.
+
+A test budgets each bounded part of a saved table at its largest: the seats, the standings, the game state, the usage, the recent summaries, the talk between hands, the settings, the owner's record, and the hand in progress with its moves, talk, notes of moves made for seats, and introductions. The sum is 537 KB for a table and 363 KB for a finished hand's document, both under the 1 MiB limit. A second test fills every part to its largest, with a raising war between the two biggest stacks at the largest blinds as the hand in progress, saves it, and checks that it fits the budget; it saves at 404 KB. These limits keep a table within Dinah's document limit, and nothing is trimmed to make a table fit.
 
 ## Hold 'Em's rules
 

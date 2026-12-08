@@ -957,22 +957,15 @@ func TestEveryChangeIsRefusedWhenItsSaveFails(t *testing.T) {
 	}
 }
 
-// TestDroppedHandsReadAsPrunedAndKeptOnesStillRead plays some hands, drops
-// the oldest, and reads hands on both sides of the cut, before and after
-// the table is opened again.
+// TestDroppedHandsReadAsPrunedAndKeptOnesStillRead plays some hands,
+// deletes the oldest hands' documents as pruning does, and reads hands on
+// both sides of the cut, before and after the table is opened again.
 func TestDroppedHandsReadAsPrunedAndKeptOnesStillRead(t *testing.T) {
 	tb, players, data := newTable(t, 3, engine.Settings{}, false)
 	tb.Play(bg)
 	enginetest.Drive(t, tb, players, func(engine.Step) bool { return tb.Finished() == 6 }, nil)
-	if first, last := tb.Stored(); first != 1 || last != 6 {
-		t.Fatalf("stored %d to %d", first, last)
-	}
-	docs := data.Count()
-	if n, err := tb.DropOldest(bg, 4); err != nil || n != 4 {
-		t.Fatalf("dropped %d, %v", n, err)
-	}
-	if data.Count() != docs-4 {
-		t.Fatalf("%d documents left of %d", data.Count(), docs)
+	for h := 1; h <= 4; h++ {
+		data.Delete(bg, engine.HandKey("t1", h))
 	}
 	for _, table := range []*engine.Table{tb, reopen(t, data)} {
 		if _, err := table.HandRecord(bg, 4); !errors.Is(err, engine.ErrPruned) {
@@ -984,14 +977,9 @@ func TestDroppedHandsReadAsPrunedAndKeptOnesStillRead(t *testing.T) {
 		if _, err := table.Replay(bg, 6, engine.Viewer{Seat: 1}); err != nil {
 			t.Fatal(err)
 		}
-	}
-	// Dropping more than is kept keeps the table and the hand in progress.
-	enginetest.Deal(t, tb, players)
-	if n, _ := tb.DropOldest(bg, 100); n != 2 {
-		t.Fatalf("dropped %d of the last two hands", n)
-	}
-	if first, _ := tb.Stored(); first != 0 || data.Current(t, "t1") == nil {
-		t.Fatal("the hand in progress or the table went with the dropped hands")
+		if got := len(enginetest.History(t, table)); got != 2 {
+			t.Fatalf("%d hands kept", got)
+		}
 	}
 }
 

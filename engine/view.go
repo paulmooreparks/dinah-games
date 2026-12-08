@@ -89,37 +89,24 @@ func (t *Table) Finished() int {
 // ErrPruned.
 func (t *Table) HandRecord(ctx context.Context, number int) (HandRecord, error) {
 	t.mu.Lock()
-	first, last := t.s.first, t.s.finished()
-	var mem *HandRecord
-	if t.s.last != nil && t.s.last.record.Number == number {
-		mem = t.s.last.record
-	}
+	last := t.s.finished()
 	usage := copyUsage(t.usage.Hands[number])
 	t.mu.Unlock()
 	if number < 1 || number > last {
 		return HandRecord{}, fmt.Errorf("there is no finished hand %d", number)
 	}
-	if first == 0 || number < first {
+	// The hand's document is the only record that the hand is kept, so it
+	// is read even when the table holds the hand in memory.
+	raw, err := t.data.Load(ctx, HandKey(t.id, number))
+	if errors.Is(err, ErrNoTable) {
 		return HandRecord{}, fmt.Errorf("hand %d: %w", number, ErrPruned)
 	}
+	if err != nil {
+		return HandRecord{}, err
+	}
 	var rec HandRecord
-	if mem != nil {
-		c, err := copyRecord(mem)
-		if err != nil {
-			return HandRecord{}, err
-		}
-		rec = *c
-	} else {
-		raw, err := t.data.Load(ctx, HandKey(t.id, number))
-		if errors.Is(err, ErrNoTable) {
-			return HandRecord{}, fmt.Errorf("hand %d: %w", number, ErrPruned)
-		}
-		if err != nil {
-			return HandRecord{}, err
-		}
-		if err := json.Unmarshal(raw, &rec); err != nil {
-			return HandRecord{}, fmt.Errorf("reading hand %d: %w", number, err)
-		}
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return HandRecord{}, fmt.Errorf("reading hand %d: %w", number, err)
 	}
 	if _, err := Rebuild(t.rules, &rec, nil); err != nil {
 		return HandRecord{}, err
@@ -304,5 +291,5 @@ func (t *Table) Info() TableInfo {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	s := t.s
-	return TableInfo{Meta: slices.Clone(s.meta), First: s.first, Finished: s.finished(), Hands: s.hands, Played: s.played}
+	return TableInfo{Meta: slices.Clone(s.meta), Finished: s.finished(), Hands: s.hands, Playing: s.current != nil, Played: s.played}
 }

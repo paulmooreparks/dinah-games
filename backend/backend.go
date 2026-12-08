@@ -67,11 +67,9 @@ type Backend struct {
 	mu     sync.Mutex // guards tables
 	tables map[string]*openTable
 
-	// writeMu covers every write that can create a document: the check
-	// for room, any pruning, and the write itself. The backend is one
-	// process, so this is enough to keep two creations from taking the
-	// same free place.
-	writeMu sync.Mutex
+	// store is the tables' data port, which guards every write that can
+	// create a document.
+	store *store
 }
 
 type openTable struct {
@@ -82,7 +80,9 @@ type openTable struct {
 // New makes a backend. seeds is the source of each hand's seed and of the
 // tables' IDs; the extension passes crypto/rand.Reader.
 func New(game Game, seeds io.Reader) *Backend {
-	return &Backend{game: game, seeds: seeds, now: time.Now, MaxDocuments: MaxDocuments, tables: map[string]*openTable{}}
+	b := &Backend{game: game, seeds: seeds, now: time.Now, MaxDocuments: MaxDocuments, tables: map[string]*openTable{}}
+	b.store = &store{b: b}
+	return b
 }
 
 // SetClock replaces the backend's clock, for tests.
@@ -141,7 +141,7 @@ func (b *Backend) Do(ctx context.Context, h Caller, action string, input json.Ra
 			return nil, err
 		}
 	case "advance":
-		st, err := b.advance(ctx, ot)
+		st, err := tb.Advance(ctx, modelseat.Player{Asker: hostAsker{}, Rules: ot.rules, MaxTokens: b.game.MaxTokens})
 		if err != nil {
 			return nil, err
 		}
@@ -197,25 +197,6 @@ func (b *Backend) Do(ctx context.Context, h Caller, action string, input json.Ra
 		return nil, fmt.Errorf("there is no action %q", action)
 	}
 	return tableOutput{Table: ref.Table, View: tb.View(viewerOf(tb)), Step: step}, nil
-}
-
-// advance makes one step of play. A step that ends a hand writes the
-// hand's document, so it runs under writeMu with room made first; any
-// other step, a model's move included, writes only the table's own
-// document and runs without it.
-func (b *Backend) advance(ctx context.Context, ot *openTable) (engine.Step, error) {
-	players := modelseat.Player{Asker: hostAsker{}, Rules: ot.rules, MaxTokens: b.game.MaxTokens}
-	if _, due := ot.table.HandOverDue(); !due {
-		return ot.table.Advance(ctx, players)
-	}
-	b.writeMu.Lock()
-	defer b.writeMu.Unlock()
-	if n, due := ot.table.HandOverDue(); due {
-		if err := b.makeRoom(ctx, engine.HandKey(ot.table.ID(), n)); err != nil {
-			return engine.Step{}, err
-		}
-	}
-	return ot.table.Advance(ctx, players)
 }
 
 func decode(input json.RawMessage, v any) error {
@@ -391,13 +372,9 @@ func (b *Backend) newTable(ctx context.Context, in newTableInput) (any, error) {
 		UsageCapUnit:     in.Settings.UsageCapUnit,
 		TalkBetweenHands: in.Settings.TalkBetweenHands,
 	}
-	b.writeMu.Lock()
-	defer b.writeMu.Unlock()
-	if err := b.makeRoom(ctx, engine.TableKey(id)); err != nil {
-		return nil, err
-	}
-	// A new table starts playing; the window then calls advance.
-	tb, err := engine.CreateTable(ctx, hostData{}, id, rules, settings, b.seeds, meta, specs, true)
+	// A new table starts playing; the window then calls advance. Its one
+	// write goes through the store, which makes room for it.
+	tb, err := engine.CreateTable(ctx, b.store, id, rules, settings, b.seeds, meta, specs, true)
 	if err != nil {
 		return nil, err
 	}
@@ -437,7 +414,8 @@ func (b *Backend) open(ctx context.Context, id string) (*openTable, error) {
 	if err != nil {
 		return nil, err
 	}
-	tb, err := engine.OpenTable(ctx, hostData{}, id, rules, b.seeds)
+	b.store.known.Store(engine.TableKey(id), true)
+	tb, err := engine.OpenTable(ctx, b.store, id, rules, b.seeds)
 	if err != nil {
 		return nil, err
 	}
@@ -458,76 +436,6 @@ func names(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	return listed.Names, nil
-}
-
-// info reads what a table keeps: from memory when it is open, since every
-// change to an open table is saved before it takes effect, and otherwise
-// from its document.
-func (b *Backend) info(ctx context.Context, id string) (engine.TableInfo, error) {
-	b.mu.Lock()
-	ot := b.tables[id]
-	b.mu.Unlock()
-	if ot != nil {
-		return ot.table.Info(), nil
-	}
-	raw, err := hostData{}.Load(ctx, engine.TableKey(id))
-	if err != nil {
-		return engine.TableInfo{}, err
-	}
-	return engine.Peek(raw)
-}
-
-// makeRoom makes sure the store can take a document of this name. Writing
-// over a document that exists needs no room. When the store is full, it
-// first deletes every hand document no table refers to, then drops the
-// oldest finished hands of the least recently played table, then of the
-// next, and so on. A table's own document and its hand in progress are
-// never dropped. The caller holds writeMu.
-func (b *Backend) makeRoom(ctx context.Context, name string) error {
-	all, err := names(ctx)
-	if err != nil {
-		return err
-	}
-	if slices.Contains(all, name) || len(all) < b.MaxDocuments {
-		return nil
-	}
-	tables, count, err := b.reconcile(ctx, all)
-	if err != nil {
-		return err
-	}
-	if count < b.MaxDocuments {
-		return nil
-	}
-	ids := make([]string, 0, len(tables))
-	for id := range tables {
-		ids = append(ids, id)
-	}
-	slices.SortStableFunc(ids, func(x, y string) int {
-		if c := tables[x].Played.Compare(tables[y].Played); c != 0 {
-			return c
-		}
-		return strings.Compare(x, y)
-	})
-	need := count - b.MaxDocuments + 1
-	target, freed := need+pruneSlack, 0
-	for _, id := range ids {
-		if freed >= target {
-			break
-		}
-		ot, err := b.open(ctx, id)
-		if err != nil {
-			continue
-		}
-		dropped, err := ot.table.DropOldest(ctx, target-freed)
-		freed += dropped
-		if err != nil && freed < need {
-			return err
-		}
-	}
-	if freed < need {
-		return fmt.Errorf("there is no room for another document among the %d Dinah keeps for this extension", b.MaxDocuments)
-	}
-	return nil
 }
 
 type tableSummary struct {
@@ -577,47 +485,4 @@ func (b *Backend) Hand(ctx context.Context, h Caller, table string, number int) 
 		return engine.HandRecord{}, err
 	}
 	return ot.table.HandRecord(ctx, number)
-}
-
-// Reconcile deletes every hand document no table refers to: a hand whose
-// table is gone, or one dropped whose deletion failed. It is what makeRoom
-// does first when the store is full.
-func (b *Backend) Reconcile(ctx context.Context, h Caller) error {
-	ctx = withHost(ctx, h)
-	all, err := names(ctx)
-	if err != nil {
-		return err
-	}
-	_, _, err = b.reconcile(ctx, all)
-	return err
-}
-
-// reconcile deletes the hand documents among all that no table refers to,
-// and returns each table's info and how many documents remain. A failed
-// deletion is left to the next reconciliation.
-func (b *Backend) reconcile(ctx context.Context, all []string) (map[string]engine.TableInfo, int, error) {
-	tables := map[string]engine.TableInfo{}
-	for _, n := range all {
-		if id, hand, ok := engine.ParseKey(n); ok && hand == 0 {
-			info, err := b.info(ctx, id)
-			if err != nil {
-				return nil, 0, err
-			}
-			tables[id] = info
-		}
-	}
-	count := len(all)
-	for _, n := range all {
-		id, hand, ok := engine.ParseKey(n)
-		if !ok || hand == 0 {
-			continue
-		}
-		if info, found := tables[id]; found && info.Keeps(hand) {
-			continue
-		}
-		if err := (hostData{}).Delete(ctx, n); err == nil {
-			count--
-		}
-	}
-	return tables, count, nil
 }

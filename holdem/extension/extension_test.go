@@ -31,7 +31,12 @@ type standInDinah struct {
 	// fail, when set, is asked before each write and delete. It says
 	// whether the operation fails, and whether it takes effect first, as
 	// when a reply is lost after the host has done the work.
-	fail   func(op, name string) (fails, done bool)
+	fail func(op, name string) (fails, done bool)
+	// before, when set, is called before each host call is served, outside
+	// the host's own lock, so a test can hold a caller at that point.
+	before func(tool, op, name string)
+	// asked, when set, is called for each model call.
+	asked  func()
 	docs   map[string][]byte
 	asks   []map[string]any
 	server *httptest.Server
@@ -71,6 +76,14 @@ func (d *standInDinah) host() *sdk.Host {
 }
 
 func (d *standInDinah) serve(tool string, raw json.RawMessage) (any, error) {
+	if d.before != nil {
+		var in struct{ Op, Name string }
+		json.Unmarshal(raw, &in)
+		d.before(tool, in.Op, in.Name)
+	}
+	if tool == "host.ask" && d.asked != nil {
+		d.asked()
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	switch tool {
@@ -384,5 +397,40 @@ func (d *standInDinah) applyLocked(op, name string, doc json.RawMessage) {
 		}
 	case "delete":
 		delete(d.docs, name)
+	}
+}
+
+func TestGameSettingsAreHeldToPortableLimits(t *testing.T) {
+	for settings, ok := range map[string]bool{
+		`{"smallBlind": 1000000, "bigBlind": 1000000, "startingStack": 100000000}`: true,
+		`{"smallBlind": 1, "bigBlind": 1, "startingStack": 1}`:                     true,
+		`{"smallBlind": 1000000, "bigBlind": 1000001, "startingStack": 100000000}`: false,
+		`{"smallBlind": 10, "bigBlind": 1000000, "startingStack": 100000001}`:      false,
+		`{"smallBlind": 30, "bigBlind": 20, "startingStack": 1000}`:                false,
+		`{"smallBlind": -1, "bigBlind": 20, "startingStack": 1000}`:                false,
+		// The review's values, which overflowed 100 times the big blind.
+		`{"smallBlind": 10, "bigBlind": 1000000000000000000, "startingStack": 7000000000000000000}`: false,
+	} {
+		if _, err := Rules(json.RawMessage(settings)); (err == nil) != ok {
+			t.Fatalf("%s: accepted %v, want %v (%v)", settings, err == nil, ok, err)
+		}
+	}
+	var schema struct {
+		Properties struct {
+			Game struct {
+				Properties map[string]struct {
+					Maximum int64 `json:"maximum"`
+				} `json:"properties"`
+			} `json:"game"`
+		} `json:"properties"`
+	}
+	for _, a := range Manifest().Actions {
+		if a.Name == "new-table" {
+			json.Unmarshal(a.InputSchema, &schema)
+		}
+	}
+	p := schema.Properties.Game.Properties
+	if p["smallBlind"].Maximum != 1000000 || p["bigBlind"].Maximum != 1000000 || p["startingStack"].Maximum != 100000000 {
+		t.Fatalf("the manifest's maxima are %+v", p)
 	}
 }

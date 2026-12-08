@@ -566,8 +566,8 @@ func TestTheButtonMovesAndALeaverStaysInTheStandings(t *testing.T) {
 // The state carried to the next hand must be the one the hand ended with.
 func TestAHandOverOnTheBlindsCarriesItsResult(t *testing.T) {
 	rules := Rules{SmallBlind: 10, BigBlind: 20, StartingStack: 5}
-	// Seat 3 left earlier with 400 chips, and four hands have been played.
-	before, _ := json.Marshal(holdemGame{Stacks: map[engine.SeatID]int{3: 400}, Hands: 4})
+	// Seat 3 left earlier with 100 chips, and four hands have been played.
+	before, _ := json.Marshal(holdemGame{Stacks: map[engine.SeatID]int{3: 100}, Hands: 4})
 	var seed engine.Seed
 	hand, _, err := rules.Deal(before, []engine.SeatID{1, 2}, seed)
 	if err != nil {
@@ -585,7 +585,7 @@ func TestAHandOverOnTheBlindsCarriesItsResult(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := hand.(*holdemHand)
-	if g.Hands != 5 || g.Button != h.button || g.Stacks[3] != 400 {
+	if g.Hands != 5 || g.Button != h.button || g.Stacks[3] != 100 {
 		t.Fatalf("the carried state forgot the hand: %+v", g)
 	}
 	for _, p := range h.players {
@@ -634,5 +634,41 @@ func TestAGameWithOnePlayerLeftIsOver(t *testing.T) {
 		if _, _, err := rules.Deal(game, seats, seed); !errors.Is(err, engine.ErrGameOver) {
 			t.Fatalf("%s: dealing to one player with chips gave %v", name, err)
 		}
+	}
+}
+
+// TestTwoAllInsAtTheLargestStacksKeepEveryChip plays two all-ins at the
+// largest blinds and stacks the limits allow, with all the chips 24 seats
+// could bring in play.
+func TestTwoAllInsAtTheLargestStacksKeepEveryChip(t *testing.T) {
+	rules := Rules{SmallBlind: MaxBlind, BigBlind: MaxBlind, StartingStack: MaxBuyIn * MaxBlind}
+	half := engine.MaxSeatsEver * rules.StartingStack / 2
+	game, _ := json.Marshal(holdemGame{Stacks: map[engine.SeatID]int{1: half, 2: half}})
+	var seed engine.Seed
+	hand, _, err := rules.Deal(game, []engine.SeatID{1, 2}, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for len(hand.Turns()) > 0 {
+		turn := hand.Turns()[0]
+		m := engine.Move{Kind: "call"}
+		for _, o := range turn.Options {
+			if o.Ranged() {
+				m = engine.Move{Kind: o.Kind, Amount: o.Max}
+			}
+		}
+		if _, err := hand.Apply(turn, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, _ := hand.Result()
+	var after holdemGame
+	json.Unmarshal(res.Game, &after)
+	if after.Stacks[1]+after.Stacks[2] != 2*half || 2*half >= 1<<53 {
+		t.Fatalf("stacks %v from %d each", after.Stacks, half)
+	}
+	h := hand.(*holdemHand)
+	if h.pot() != 2*half {
+		t.Fatalf("the pot is %d, want %d", h.pot(), 2*half)
 	}
 }
