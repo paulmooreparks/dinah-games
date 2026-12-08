@@ -135,7 +135,7 @@ func TestATableOfModelSeatsPlaysUntilOneHasEveryChip(t *testing.T) {
 		game += u.Seats[id]["tokens"]
 	}
 	hands := 0.0
-	for _, r := range tb.History() {
+	for _, r := range enginetest.History(t, tb) {
 		hands += r.Usage["tokens"]
 	}
 	if u.Game["tokens"] != game || hands != game {
@@ -162,7 +162,7 @@ func TestEveryActionSavesTheTableBeforeReturning(t *testing.T) {
 	same("play")
 	enginetest.Drive(t, tb, players, func(st engine.Step) bool {
 		same(string(st.Kind))
-		if len(tb.History()) == 2 {
+		if tb.Finished() == 2 {
 			tb.Pause(bg, true)
 			same("pause")
 		}
@@ -188,7 +188,7 @@ func TestAChangeWhoseSaveFailsDoesNotHappen(t *testing.T) {
 	}
 	// Every step is first tried with the save failing, then let through.
 	failedSteps := 0
-	for guard := 0; len(tb.History()) < 3 && guard < 10000; guard++ {
+	for guard := 0; tb.Finished() < 3 && guard < 10000; guard++ {
 		usage := tb.Usage().Game["tokens"]
 		data.SetFailSaves(true)
 		_, err := tb.Advance(bg, players)
@@ -222,7 +222,7 @@ func TestAChangeWhoseSaveFailsDoesNotHappen(t *testing.T) {
 	if tb.Status() != engine.Playing {
 		t.Fatal("a pause whose save failed took effect")
 	}
-	if len(tb.History()) < 3 {
+	if tb.Finished() < 3 {
 		t.Fatal("play did not go on after failed saves")
 	}
 }
@@ -239,7 +239,7 @@ func TestAnIllegalAnswerIsRetriedOnceAndOnlyTheSeatSeesWhatItSaid(t *testing.T) 
 		t.Fatalf("the retry did not give the reason: %+v", bad.Seen)
 	}
 	public, private := false, false
-	for _, e := range tb.History()[0].Entries {
+	for _, e := range enginetest.History(t, tb)[0].Entries {
 		switch {
 		case e.Kind == "fallback" && e.Seat == 1:
 			public = e.Audience.Everyone && strings.Contains(string(e.Detail), "a move that is not allowed")
@@ -268,7 +268,7 @@ func TestAProviderErrorReachesOnlyTheSeat(t *testing.T) {
 	}
 	tb.Play(bg)
 	enginetest.Drive(t, tb, players, untilHandOver, nil)
-	for _, e := range tb.History()[0].Entries {
+	for _, e := range enginetest.History(t, tb)[0].Entries {
 		if e.Audience.Sees(engine.Viewer{Seat: 2}) && strings.Contains(string(e.Detail), "SECRET") {
 			t.Fatalf("seat 2 can read the provider's error: %+v", e)
 		}
@@ -316,7 +316,7 @@ func TestClosingTheWindowCancelsTheMoveAndTheTableResumesMidHand(t *testing.T) {
 		}
 		tb.Play(bg)
 		steps := 0
-		for len(tb.History()) < 3 {
+		for tb.Finished() < 3 {
 			steps++
 			if steps == interruptAt {
 				ctx, cancel := context.WithCancel(bg)
@@ -346,7 +346,7 @@ func TestClosingTheWindowCancelsTheMoveAndTheTableResumesMidHand(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		return tb.History()
+		return enginetest.History(t, tb)
 	}
 	whole := playThreeHands(0)
 	stopped := playThreeHands(6)
@@ -508,7 +508,7 @@ func TestViewsHideOtherSeatsCardsAndTheSeedUntilTheHandEnds(t *testing.T) {
 		}
 		return false
 	}, nil)
-	seed := hex.EncodeToString(tb.History()[0].Seed[:])
+	seed := hex.EncodeToString(enginetest.History(t, tb)[0].Seed[:])
 	if !strings.Contains(string(tb.View(engine.Viewer{Seat: 1})), seed) {
 		t.Fatal("the seed is not shown once the hand is over")
 	}
@@ -553,7 +553,7 @@ func TestAWatcherSeesEveryHandOnlyWhenNoPersonIsSeated(t *testing.T) {
 			t.Fatalf("with the person gone, the watcher cannot see %s", c)
 		}
 	}
-	steps, err := tb.Replay(1, watcher)
+	steps, err := tb.Replay(bg, 1, watcher)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -583,7 +583,7 @@ func TestReplayShowsEachViewerWhatItSawAtTheTime(t *testing.T) {
 		return untilHandOver(st)
 	}, nil)
 	for _, v := range []engine.SeatID{1, 2, 3} {
-		steps, err := tb.Replay(1, engine.Viewer{Seat: v})
+		steps, err := tb.Replay(bg, 1, engine.Viewer{Seat: v})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -631,12 +631,12 @@ func TestPauseAndTheUsageCapWaitForTheHandToEnd(t *testing.T) {
 						t.Fatal("the table stopped before the hand ended")
 					}
 				}
-				if len(tb.History()) == 3 {
+				if tb.Finished() == 3 {
 					tb.End(bg, true)
 				}
 				return false
 			}, nil)
-			hands := len(tb.History())
+			hands := tb.Finished()
 			if c.paused && (tb.Status() != engine.Paused || hands != 1) {
 				t.Fatalf("status %s after %d hands", tb.Status(), hands)
 			}
@@ -678,7 +678,7 @@ func TestEndGameAndLeavingTakeEffectWhenTheHandEnds(t *testing.T) {
 		}
 		return false
 	}, nil)
-	hist := tb.History()
+	hist := enginetest.History(t, tb)
 	if tb.Status() != engine.Finished || len(hist) != 3 {
 		t.Fatalf("status %s after %d hands", tb.Status(), len(hist))
 	}
@@ -704,8 +704,8 @@ func TestATableLeftWithOnePlayerIsOver(t *testing.T) {
 		}
 		return false
 	}, nil)
-	if tb.Status() != engine.Finished || len(tb.History()) != 1 {
-		t.Fatalf("status %s after %d hands", tb.Status(), len(tb.History()))
+	if tb.Status() != engine.Finished || tb.Finished() != 1 {
+		t.Fatalf("status %s after %d hands", tb.Status(), tb.Finished())
 	}
 }
 
@@ -722,9 +722,9 @@ func TestAPlayerJoiningMidHandSitsDownWhenItEnds(t *testing.T) {
 			players.Add(id, 99, false)
 			joined = id
 		}
-		return len(tb.History()) == 2
+		return tb.Finished() == 2
 	}, nil)
-	hist := tb.History()
+	hist := enginetest.History(t, tb)
 	if slices.Contains(hist[0].Seats, joined) || !slices.Contains(hist[1].Seats, joined) {
 		t.Fatalf("the late player sat down at the wrong time: %v then %v", hist[0].Seats, hist[1].Seats)
 	}
@@ -742,7 +742,7 @@ func TestTalkIsLoggedBesideTheMoveAndReachesTheOtherSeats(t *testing.T) {
 	tb.Play(bg)
 	enginetest.Drive(t, tb, players, untilHandOver, nil)
 	said := false
-	for _, e := range tb.History()[0].Entries {
+	for _, e := range enginetest.History(t, tb)[0].Entries {
 		if e.Kind == "say" && e.Seat == 1 && e.Audience.Everyone && strings.Contains(string(e.Detail), "I never bluff.") {
 			said = true
 		}
@@ -769,8 +769,8 @@ func TestWhatTheTableReturnsIsACopy(t *testing.T) {
 	tb, players, _ := newTable(t, 2, engine.Settings{}, false)
 	tb.Play(bg)
 	enginetest.Drive(t, tb, players, untilHandOver, nil)
-	before := fmt.Sprint(tb.History(), tb.Seat(1), tb.Usage())
-	h := tb.History()
+	before := fmt.Sprint(enginetest.History(t, tb), tb.Seat(1), tb.Usage())
+	h := enginetest.History(t, tb)
 	h[0].Moves[0].Move.Kind = "changed"
 	h[0].Entries[0].Detail[0] = 'X'
 	h[0].Entries[0].Audience.Seats = append(h[0].Entries[0].Audience.Seats, 9)
@@ -785,7 +785,7 @@ func TestWhatTheTableReturnsIsACopy(t *testing.T) {
 	u := tb.Usage()
 	u.Game["tokens"] = -1
 	u.Seats[1]["tokens"] = -1
-	steps, err := tb.Replay(1, engine.Viewer{Seat: 1})
+	steps, err := tb.Replay(bg, 1, engine.Viewer{Seat: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -795,10 +795,10 @@ func TestWhatTheTableReturnsIsACopy(t *testing.T) {
 			d.Log[0].Detail[0] = 'X'
 		}
 	}
-	if after := fmt.Sprint(tb.History(), tb.Seat(1), tb.Usage()); after != before {
+	if after := fmt.Sprint(enginetest.History(t, tb), tb.Seat(1), tb.Usage()); after != before {
 		t.Fatal("changing what the table returned changed the table")
 	}
-	if _, err := tb.Replay(1, engine.Viewer{Seat: 1}); err != nil {
+	if _, err := tb.Replay(bg, 1, engine.Viewer{Seat: 1}); err != nil {
 		t.Fatalf("the replay broke: %v", err)
 	}
 }
@@ -809,12 +809,12 @@ func TestEachModelSeatIntroducesItselfOnceBeforeItsFirstHand(t *testing.T) {
 	var introduced []engine.SeatID
 	enginetest.Drive(t, tb, players, func(st engine.Step) bool {
 		if st.Kind == engine.StepIntroduced {
-			if len(tb.History()) > 0 {
+			if tb.Finished() > 0 {
 				t.Fatal("a seat introduced itself after play began")
 			}
 			introduced = append(introduced, st.Seat)
 		}
-		return len(tb.History()) == 2
+		return tb.Finished() == 2
 	}, nil)
 	if fmt.Sprint(introduced) != "[1 2 3]" {
 		t.Fatalf("introductions %v", introduced)
@@ -828,7 +828,7 @@ func TestEachModelSeatIntroducesItselfOnceBeforeItsFirstHand(t *testing.T) {
 	// The introductions open the first hand's log, for everyone to read,
 	// and the seats' bios go into every request.
 	found := 0
-	for _, e := range tb.History()[0].Entries {
+	for _, e := range enginetest.History(t, tb)[0].Entries {
 		if e.Kind == "introduce" && e.Audience.Everyone {
 			found++
 		}
@@ -853,7 +853,7 @@ func TestAModelThatDeclinesToIntroduceItselfIsNotAskedAgain(t *testing.T) {
 		return engine.Answer{Move: foldOrCheck(d.Turn)}, nil
 	})
 	tb.Play(bg)
-	enginetest.Drive(t, tb, players, func(engine.Step) bool { return len(tb.History()) == 2 }, nil)
+	enginetest.Drive(t, tb, players, func(engine.Step) bool { return tb.Finished() == 2 }, nil)
 	if asked != 2 || tb.Seat(1).Name != "P1" {
 		t.Fatalf("asked %d times; seat 1 plays as %q", asked, tb.Seat(1).Name)
 	}
@@ -868,7 +868,7 @@ func TestTalkBetweenHandsIsOffByDefault(t *testing.T) {
 			if st.Kind == engine.StepTalked {
 				talked++
 			}
-			return len(tb.History()) == 3
+			return tb.Finished() == 3
 		}, nil)
 		if !on {
 			if talked != 0 {
@@ -881,7 +881,7 @@ func TestTalkBetweenHandsIsOffByDefault(t *testing.T) {
 			t.Fatalf("seats talked %d times after two hands", talked)
 		}
 		said := 0
-		for _, e := range tb.History()[1].Entries {
+		for _, e := range enginetest.History(t, tb)[1].Entries {
 			if e.Kind == "say" && e.Audience.Everyone && strings.Contains(string(e.Detail), "good hand") {
 				said++
 			}
@@ -957,11 +957,58 @@ func TestEveryChangeIsRefusedWhenItsSaveFails(t *testing.T) {
 	}
 }
 
-// TestATableTrimsItsHistoryToFitItsStore gives the table a data port with a
-// small limit and checks that play goes on, keeping fewer hands.
-func TestATableTrimsItsHistoryToFitItsStore(t *testing.T) {
+// TestDroppedHandsReadAsPrunedAndKeptOnesStillRead plays some hands, drops
+// the oldest, and reads hands on both sides of the cut, before and after
+// the table is opened again.
+func TestDroppedHandsReadAsPrunedAndKeptOnesStillRead(t *testing.T) {
+	tb, players, data := newTable(t, 3, engine.Settings{}, false)
+	tb.Play(bg)
+	enginetest.Drive(t, tb, players, func(engine.Step) bool { return tb.Finished() == 6 }, nil)
+	if first, last := tb.Stored(); first != 1 || last != 6 {
+		t.Fatalf("stored %d to %d", first, last)
+	}
+	docs := data.Count()
+	if n, err := tb.DropOldest(bg, 4); err != nil || n != 4 {
+		t.Fatalf("dropped %d, %v", n, err)
+	}
+	if data.Count() != docs-4 {
+		t.Fatalf("%d documents left of %d", data.Count(), docs)
+	}
+	for _, table := range []*engine.Table{tb, reopen(t, data)} {
+		if _, err := table.HandRecord(bg, 4); !errors.Is(err, engine.ErrPruned) {
+			t.Fatalf("a dropped hand read as %v", err)
+		}
+		if rec, err := table.HandRecord(bg, 5); err != nil || rec.Number != 5 || len(rec.Moves) == 0 {
+			t.Fatalf("a kept hand read as %d, %v", rec.Number, err)
+		}
+		if _, err := table.Replay(bg, 6, engine.Viewer{Seat: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Dropping more than is kept keeps the table and the hand in progress.
+	enginetest.Deal(t, tb, players)
+	if n, _ := tb.DropOldest(bg, 100); n != 2 {
+		t.Fatalf("dropped %d of the last two hands", n)
+	}
+	if first, _ := tb.Stored(); first != 0 || data.Current(t, "t1") == nil {
+		t.Fatal("the hand in progress or the table went with the dropped hands")
+	}
+}
+
+func reopen(t *testing.T, data engine.Data) *engine.Table {
+	t.Helper()
+	re, err := engine.OpenTable(bg, data, "t1", testRules, enginetest.SeedSource(9))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return re
+}
+
+// TestATableTooLargeForItsStoreLeavesOutWhatIsKeptElsewhere gives the table
+// a data port whose limit is below the table's full size, and checks that
+// play goes on.
+func TestATableTooLargeForItsStoreLeavesOutWhatIsKeptElsewhere(t *testing.T) {
 	mem := enginetest.NewMemData()
-	mem.Max = 40000
 	data := enginetest.LimitedData{MemData: mem}
 	tb, err := engine.NewTable(bg, data, "t1", testRules, engine.Settings{}, enginetest.SeedSource(8))
 	if err != nil {
@@ -973,26 +1020,12 @@ func TestATableTrimsItsHistoryToFitItsStore(t *testing.T) {
 		players.Add(id, uint64(i+20), false)
 	}
 	tb.Play(bg)
-	played := 0
-	enginetest.Drive(t, tb, players, func(st engine.Step) bool {
-		if st.Kind == engine.StepHandOver {
-			played = st.Hand
-		}
-		return played == 30
-	}, nil)
-	kept := tb.History()
-	if len(kept) >= 30 || len(kept) == 0 || kept[len(kept)-1].Number != 30 {
-		t.Fatalf("kept %d hands, the last numbered %d", len(kept), kept[len(kept)-1].Number)
-	}
-	re, err := engine.OpenTable(bg, data, "t1", testRules, enginetest.SeedSource(9))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(re.History()) != len(kept) {
-		t.Fatal("the saved table kept a different history")
-	}
-	enginetest.Deal(t, re, players)
-	if h := re.History(); len(h) > 0 && h[len(h)-1].Number != 30 {
-		t.Fatal("hand numbering restarted after trimming")
+	mem.Max = 1 << 20
+	enginetest.Drive(t, tb, players, func(engine.Step) bool { return tb.Finished() == 3 }, nil)
+	raw, _ := mem.Load(bg, "t1")
+	mem.Max = len(raw) - 100 // the table as it stands no longer fits
+	enginetest.Drive(t, tb, players, func(engine.Step) bool { return tb.Finished() == 6 }, nil)
+	if rec, err := tb.HandRecord(bg, 6); err != nil || rec.Number != 6 {
+		t.Fatalf("the last hand read as %v", err)
 	}
 }

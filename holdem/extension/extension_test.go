@@ -3,6 +3,7 @@ package extension
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	sdk "github.com/paulmooreparks/dinah-extension-go"
 
@@ -25,6 +27,7 @@ import (
 // and at most 1 MiB of JSON.
 type standInDinah struct {
 	mu     sync.Mutex
+	limit  int // documents kept at most, as Dinah's 1,000
 	docs   map[string][]byte
 	asks   []map[string]any
 	server *httptest.Server
@@ -35,7 +38,7 @@ var documentName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
 const documentLimit = 1 << 20
 
 func newStandInDinah(t *testing.T) *standInDinah {
-	d := &standInDinah{docs: map[string][]byte{}}
+	d := &standInDinah{docs: map[string][]byte{}, limit: backend.MaxDocuments}
 	d.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer secret" {
 			http.Error(w, "no", http.StatusUnauthorized)
@@ -111,7 +114,13 @@ func (d *standInDinah) serve(tool string, raw json.RawMessage) (any, error) {
 			if len(in.Document) > documentLimit || !json.Valid(in.Document) {
 				return nil, fmt.Errorf("the document %s is %d bytes, over the limit", in.Name, len(in.Document))
 			}
+			if _, ok := d.docs[in.Name]; !ok && len(d.docs) >= d.limit {
+				return nil, fmt.Errorf("an extension keeps at most %d documents", d.limit)
+			}
 			d.docs[in.Name] = slices.Clone(in.Document)
+			return map[string]any{"found": true}, nil
+		case "delete":
+			delete(d.docs, in.Name)
 			return map[string]any{"found": true}, nil
 		}
 	}
@@ -155,6 +164,30 @@ func TestTheManifestValidatesAndMatchesTheBackend(t *testing.T) {
 	}
 	if len(DraftPermissions) != len(names) {
 		t.Fatal("a draft permission belongs to no action")
+	}
+}
+
+// TestEachActionDeclaresItsEffect holds the manifest to the effect levels
+// agreed for the actions an agent may call: an action that can ask a model
+// spends the person's usage, so it is network, and Dinah asks the person
+// before an agent runs it.
+func TestEachActionDeclaresItsEffect(t *testing.T) {
+	want := map[string]string{
+		"models": "read", "tables": "read", "open": "read",
+		"advance": "network", "new-table": "network", "play": "network",
+		"pause": "local", "end": "local", "leave": "local", "add-player": "local", "move": "local",
+	}
+	m := Manifest()
+	if len(m.Actions) != len(want) {
+		t.Fatalf("%d actions, %d effect levels agreed", len(m.Actions), len(want))
+	}
+	for _, a := range m.Actions {
+		if a.Effect != want[a.Name] {
+			t.Fatalf("%s declares %q, want %q", a.Name, a.Effect, want[a.Name])
+		}
+		if (a.Effect == "read") != (a.Replay == "pure") {
+			t.Fatalf("%s is %s with replay %s", a.Name, a.Effect, a.Replay)
+		}
 	}
 }
 
@@ -244,10 +277,10 @@ func TestAPersonPlaysThroughTheMoveAction(t *testing.T) {
 	}
 }
 
-// TestALongGameStaysWithinTheDocumentLimit plays more hands than a table
-// keeps at the largest table, with every seat talking, and relies on the
-// stand-in host refusing any document over Dinah's limit.
-func TestALongGameStaysWithinTheDocumentLimit(t *testing.T) {
+// TestALongGameKeepsEachHandInADocument plays a long game at the largest
+// table with every seat talking. The table's own document stays small,
+// since each finished hand is a document of its own.
+func TestALongGameKeepsEachHandInADocument(t *testing.T) {
 	if testing.Short() {
 		t.Skip("a long game")
 	}
@@ -257,7 +290,7 @@ func TestALongGameStaysWithinTheDocumentLimit(t *testing.T) {
 	created := do(t, b, dinah, "new-table", `{"title": "Long", "settings": {"talkBetweenHands": true}, "game": {"startingStack": 100000}, "seats": [`+seats+`]}`)
 	id := created["table"].(string)
 	hands := 0.0
-	for guard := 0; guard < 100000 && hands < engine.HistoryKept+10; guard++ {
+	for guard := 0; guard < 100000 && hands < 60; guard++ {
 		out := do(t, b, dinah, "advance", `{"table": "`+id+`"}`)
 		step := out["step"].(map[string]any)
 		if step["kind"] == "hand-over" {
@@ -267,9 +300,66 @@ func TestALongGameStaysWithinTheDocumentLimit(t *testing.T) {
 			t.Fatalf("the game stopped after %v hands", hands)
 		}
 	}
-	size := len(dinah.docs["table-"+id])
-	t.Logf("a six-seat table after %v hands is %d bytes", hands, size)
-	if size > documentLimit*3/4 {
-		t.Fatalf("the table is %d bytes, too close to the %d limit", size, documentLimit)
+	table := len(dinah.docs["table-"+id])
+	largest := 0
+	for n := 1; n <= 60; n++ {
+		doc, ok := dinah.docs[engine.HandKey("table-"+id, n)]
+		if !ok {
+			t.Fatalf("hand %d has no document", n)
+		}
+		largest = max(largest, len(doc))
+	}
+	t.Logf("after 60 hands the table is %d bytes and its largest hand %d bytes", table, largest)
+	if table > 100<<10 || largest > 100<<10 {
+		t.Fatalf("the table is %d bytes and a hand %d", table, largest)
+	}
+}
+
+// TestPruningDropsTheLeastRecentlyPlayedTablesOldestHandsFirst gives the
+// store a small document limit and plays two tables. When the store is
+// full, the oldest hands of the table played least recently go first, no
+// table's own document is dropped, and a dropped hand reads as pruned.
+func TestPruningDropsTheLeastRecentlyPlayedTablesOldestHandsFirst(t *testing.T) {
+	dinah := newStandInDinah(t)
+	dinah.limit = 30
+	b := backend.New(Game, seeds())
+	b.MaxDocuments = 30
+	clock := time.Date(2026, 12, 9, 2, 0, 0, 0, time.UTC)
+	b.SetClock(func() time.Time { clock = clock.Add(time.Second); return clock })
+	seats := `[{"kind": "model", "provider": "prov", "model": "small"}, {"kind": "model", "provider": "prov", "model": "small"}]`
+	play := func(id string, hands float64) {
+		t.Helper()
+		for done := 0.0; done < hands; {
+			out := do(t, b, dinah, "advance", `{"table": "`+id+`"}`)
+			if step := out["step"].(map[string]any); step["kind"] == "hand-over" {
+				done++
+			}
+		}
+	}
+	a := do(t, b, dinah, "new-table", `{"title": "A", "seats": `+seats+`}`)["table"].(string)
+	play(a, 10)
+	c := do(t, b, dinah, "new-table", `{"title": "B", "seats": `+seats+`}`)["table"].(string)
+	play(c, 25)
+	if n := len(dinah.docs); n > 30 {
+		t.Fatalf("the store holds %d documents", n)
+	}
+	for _, doc := range []string{"tables", "table-" + a, "table-" + c} {
+		if _, ok := dinah.docs[doc]; !ok {
+			t.Fatalf("%s was dropped", doc)
+		}
+	}
+	if _, ok := dinah.docs[engine.HandKey("table-"+a, 1)]; ok {
+		t.Fatal("table A, played least recently, kept its oldest hand")
+	}
+	if _, ok := dinah.docs[engine.HandKey("table-"+c, 25)]; !ok {
+		t.Fatal("table B lost its newest hand")
+	}
+	// A hand that was dropped reads as pruned, and a kept one still reads.
+	fresh := backend.New(Game, seeds())
+	if _, err := fresh.Hand(bg, dinah.host(), a, 1); !errors.Is(err, engine.ErrPruned) {
+		t.Fatalf("reading a dropped hand gave %v", err)
+	}
+	if rec, err := fresh.Hand(bg, dinah.host(), c, 25); err != nil || rec.Number != 25 {
+		t.Fatalf("reading a kept hand gave %+v, %v", rec.Number, err)
 	}
 }

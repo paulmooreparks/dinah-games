@@ -43,7 +43,7 @@ func TestATrickGameWithPartnersBiddingAndADummyNeedsNoTableChange(t *testing.T) 
 	}
 	tb.Play(bg)
 	enginetest.Drive(t, tb, players, func(st engine.Step) bool {
-		if len(tb.History()) == 6 {
+		if tb.Finished() == 6 {
 			tb.End(bg, true)
 		}
 		rec := data.Current(t, "t4")
@@ -74,7 +74,7 @@ func TestATrickGameWithPartnersBiddingAndADummyNeedsNoTableChange(t *testing.T) 
 	}, nil)
 	dummyPlays := 0
 	partner := map[engine.SeatID]engine.SeatID{1: 3, 3: 1, 2: 4, 4: 2}
-	for _, rec := range tb.History() {
+	for _, rec := range enginetest.History(t, tb) {
 		var declarer engine.SeatID
 		for _, e := range rec.Entries {
 			if e.Kind == "contract" {
@@ -124,8 +124,8 @@ func TestAGameThatNeedsAPlayerPausesUntilOneSitsDown(t *testing.T) {
 		}
 		return false
 	}, nil)
-	if tb.Status() != engine.Paused || len(tb.History()) != 1 {
-		t.Fatalf("status %s after %d hands", tb.Status(), len(tb.History()))
+	if tb.Status() != engine.Paused || tb.Finished() != 1 {
+		t.Fatalf("status %s after %d hands", tb.Status(), tb.Finished())
 	}
 	id, err := tb.AddSeat(bg, engine.SeatSpec{Kind: engine.ModelSeat, Name: "T5"})
 	if err != nil {

@@ -29,17 +29,30 @@ type Data interface {
 	// Save replaces the saved state. The table treats a change as made only
 	// when Save returns nil.
 	Save(ctx context.Context, key string, data []byte) error
+	// Delete removes a saved document. Deleting one that does not exist is
+	// not an error.
+	Delete(ctx context.Context, key string) error
 }
 
+// HandKey is the key under which a table keeps a finished hand. Each
+// finished hand is a document of its own, written once when the hand ends.
+func HandKey(table string, number int) string {
+	return fmt.Sprintf("%s.hand-%d", table, number)
+}
+
+// ErrPruned is returned for a finished hand the table no longer keeps.
+var ErrPruned = errors.New("that hand is no longer kept")
+
 // Limited is implemented by a data port whose documents have a size
-// limit. A table saved through it drops its oldest finished hands as far
-// as it must to fit, so that a long game never outgrows its store.
+// limit, or zero for none. A table saved through it leaves out the copy of its last finished
+// hand and the summaries of recent hands, both of which are kept elsewhere,
+// before it gives up, so that play does not stop over size.
 type Limited interface {
 	Limit() int
 }
 
 // ErrTooLarge is returned when a table does not fit its data port's limit
-// even with no finished hands kept.
+// even with everything it can leave out left out.
 var ErrTooLarge = errors.New("the table is too large to save")
 
 // ErrNoTable is returned by Data.Load for a key with nothing saved.
@@ -49,10 +62,6 @@ var ErrNoTable = errors.New("there is no such table")
 // but the answer holds no move that can be read. The table sends the seat
 // the reason and asks once more, as it does for an illegal move.
 var ErrUnplayable = errors.New("the answer could not be played")
-
-// HistoryKept is how many finished hands a table keeps, oldest dropped
-// first, so that a saved table stays within a host's document limit.
-const HistoryKept = 40
 
 // ErrBusy refuses an action while another action on the table is asking a
 // model for its move.
@@ -232,10 +241,11 @@ type state struct {
 	endAsked   bool
 	game       json.RawMessage
 	standings  []Standing
-	history    []HandRecord // a finished record is never changed
-	hands      int          // hands dealt, including those dropped from history
-	lobby      []Event      // talk between hands, logged with the next hand
-	talkDue    []SeatID     // seats still to be asked for talk between hands
+	hands      int           // hands dealt, the one in progress included
+	first      int           // the oldest finished hand still kept, or 0
+	recent     []HandSummary // the last few finished hands, for requests
+	lobby      []Event       // talk between hands, logged with the next hand
+	talkDue    []SeatID      // seats still to be asked for talk between hands
 	current    *liveHand
 	last       *liveHand // never changed once its hand is over
 }
@@ -300,8 +310,10 @@ type savedTable struct {
 	EndAsked   bool            `json:"endAsked,omitempty"`
 	Game       json.RawMessage `json:"game,omitempty"`
 	Standings  []Standing      `json:"standings,omitempty"`
-	History    []HandRecord    `json:"history"`
 	Hands      int             `json:"hands,omitempty"`
+	First      int             `json:"first,omitempty"`
+	Recent     []HandSummary   `json:"recent,omitempty"`
+	Last       *HandRecord     `json:"last,omitempty"`
 	Lobby      []Event         `json:"lobby,omitempty"`
 	TalkDue    []SeatID        `json:"talkDue,omitempty"`
 	Current    *HandRecord     `json:"current,omitempty"`
@@ -331,10 +343,7 @@ func OpenTable(ctx context.Context, data Data, key string, rules Rules, seeds io
 		return nil, fmt.Errorf("reading the table: %w", err)
 	}
 	s := &state{settings: sv.Settings, seats: sv.Seats, status: sv.Status, pauseAsked: sv.PauseAsked, endAsked: sv.EndAsked,
-		game: sv.Game, standings: sv.Standings, history: sv.History, hands: sv.Hands, lobby: sv.Lobby, talkDue: sv.TalkDue}
-	if s.hands == 0 && len(s.history) > 0 {
-		s.hands = s.history[len(s.history)-1].Number
-	}
+		game: sv.Game, standings: sv.Standings, hands: sv.Hands, first: sv.First, recent: sv.Recent, lobby: sv.Lobby, talkDue: sv.TalkDue}
 	if sv.Current != nil {
 		h, err := Rebuild(rules, sv.Current, nil)
 		if err != nil {
@@ -342,10 +351,9 @@ func OpenTable(ctx context.Context, data Data, key string, rules Rules, seeds io
 		}
 		s.current = &liveHand{hand: h, record: sv.Current}
 	}
-	if n := len(s.history); n > 0 {
-		rec := s.history[n-1]
-		if h, err := Rebuild(rules, &rec, nil); err == nil {
-			s.last = &liveHand{hand: h, record: &rec}
+	if sv.Last != nil {
+		if h, err := Rebuild(rules, sv.Last, nil); err == nil {
+			s.last = &liveHand{hand: h, record: sv.Last}
 		}
 	}
 	book := newUsageBook()
@@ -366,26 +374,27 @@ func OpenTable(ctx context.Context, data Data, key string, rules Rules, seeds io
 // only the table's owner can read it. The caller holds the lock.
 func (t *Table) save(ctx context.Context, s *state) error {
 	sv := savedTable{Settings: s.settings, Seats: s.seats, Status: s.status, PauseAsked: s.pauseAsked, EndAsked: s.endAsked,
-		Game: s.game, Standings: s.standings, History: s.history, Hands: s.hands, Lobby: s.lobby, TalkDue: s.talkDue, Usage: t.usage}
+		Game: s.game, Standings: s.standings, Hands: s.hands, First: s.first, Recent: s.recent, Lobby: s.lobby, TalkDue: s.talkDue, Usage: t.usage}
 	if s.current != nil {
 		sv.Current = s.current.record
+	}
+	if s.last != nil {
+		sv.Last = s.last.record
 	}
 	raw, err := json.Marshal(sv)
 	if err != nil {
 		return err
 	}
-	if l, ok := t.data.(Limited); ok {
-		for len(raw) > l.Limit() {
-			if len(s.history) == 0 {
-				return fmt.Errorf("%w: %d bytes against a limit of %d", ErrTooLarge, len(raw), l.Limit())
-			}
-			// Drop the oldest kept hands, a quarter at a time, and try again.
-			drop := max(1, len(s.history)/4)
-			s.history = slices.Clone(s.history[drop:])
-			sv.History = s.history
-			if raw, err = json.Marshal(sv); err != nil {
-				return err
-			}
+	if l, ok := t.data.(Limited); ok && l.Limit() > 0 && len(raw) > l.Limit() {
+		// The last hand has a document of its own, and the summaries are a
+		// convenience for requests, so both may be left out.
+		s.last, s.recent = nil, nil
+		sv.Last, sv.Recent = nil, nil
+		if raw, err = json.Marshal(sv); err != nil {
+			return err
+		}
+		if len(raw) > l.Limit() {
+			return fmt.Errorf("%w: %d bytes against a limit of %d", ErrTooLarge, len(raw), l.Limit())
 		}
 	}
 	return t.data.Save(ctx, t.key, raw)
@@ -404,7 +413,7 @@ func (t *Table) stage() (*state, error) {
 		s.seats[i] = &c
 	}
 	s.standings = slices.Clone(old.standings)
-	s.history = slices.Clip(old.history)
+	s.recent = slices.Clip(old.recent)
 	s.lobby = slices.Clip(old.lobby)
 	s.talkDue = slices.Clone(old.talkDue)
 	s.game = slices.Clone(old.game)
@@ -596,7 +605,15 @@ func (t *Table) Advance(ctx context.Context, players Players) (Step, error) {
 	if len(turns) == 0 {
 		defer t.mu.Unlock()
 		n := cur.record.Number
-		err := t.commit(ctx, func(s *state) error { s.endHand(); return nil })
+		err := t.commit(ctx, func(s *state) error {
+			// The finished hand is written once, under a key of its own,
+			// before the table that refers to it is saved.
+			raw, err := json.Marshal(s.endHand())
+			if err != nil {
+				return err
+			}
+			return t.data.Save(ctx, HandKey(t.key, n), raw)
+		})
 		return Step{Kind: StepHandOver, Hand: n, Status: t.s.status}, err
 	}
 	// The turns are taken one at a time, in the order the rules give.
@@ -755,9 +772,8 @@ func (s *state) decision(purpose Purpose, seat SeatID) Decision {
 			d.Players++
 		}
 	}
-	from := max(0, len(s.history)-recentHands)
-	for _, rec := range s.history[from:] {
-		d.Recent = append(d.Recent, HandSummary{Number: rec.Number, Summary: slices.Clone(rec.Summary)})
+	for _, h := range s.recent {
+		d.Recent = append(d.Recent, HandSummary{Number: h.Number, Summary: slices.Clone(h.Summary)})
 	}
 	for i, e := range s.lobby {
 		if e.Audience.Sees(Viewer{Seat: seat}) {
@@ -1017,7 +1033,9 @@ func addEntries(rec *HandRecord, events ...Event) {
 	}
 }
 
-func (s *state) endHand() {
+// endHand closes the hand in progress and returns its record, which the
+// caller stores as a document of its own.
+func (s *state) endHand() *HandRecord {
 	cur := s.current
 	res, _ := cur.hand.Result()
 	rec := cur.record
@@ -1027,9 +1045,12 @@ func (s *state) endHand() {
 	addEntries(rec, Event{Kind: "seed", Audience: Everyone, Detail: detail})
 	s.game = res.Game
 	s.standings = res.Standings
-	s.history = append(s.history, *rec)
-	if n := len(s.history); n > HistoryKept {
-		s.history = slices.Clone(s.history[n-HistoryKept:])
+	if s.first == 0 {
+		s.first = rec.Number
+	}
+	s.recent = append(slices.Clip(s.recent), HandSummary{Number: rec.Number, Summary: slices.Clone(rec.Summary)})
+	if n := len(s.recent); n > recentHands {
+		s.recent = slices.Clone(s.recent[n-recentHands:])
 	}
 	s.last, s.current = cur, nil
 	for _, seat := range s.seats {
@@ -1047,6 +1068,60 @@ func (s *state) endHand() {
 			}
 		}
 	}
+	return rec
+}
+
+// finished is the number of the last finished hand, or 0.
+func (s *state) finished() int {
+	if s.current != nil {
+		return s.hands - 1
+	}
+	return s.hands
+}
+
+// Stored returns the range of finished hands the table still keeps, or
+// zeros when it keeps none.
+func (t *Table) Stored() (first, last int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.s.first == 0 {
+		return 0, 0
+	}
+	return t.s.first, t.s.finished()
+}
+
+// DropOldest stops keeping up to n of the table's oldest finished hands and
+// deletes their documents, and returns how many it dropped. The table is
+// saved first, so a hand it still refers to is never missing; a deletion
+// that then fails leaves only an unused document behind. The hand in
+// progress and the table itself are never dropped.
+func (t *Table) DropOldest(ctx context.Context, n int) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	from, to := t.s.first, 0
+	err := t.commit(ctx, func(s *state) error {
+		last := s.finished()
+		if s.first == 0 || n <= 0 {
+			return nil
+		}
+		to = min(s.first+n-1, last)
+		if to == last {
+			s.first = 0
+		} else {
+			s.first = to + 1
+		}
+		return nil
+	})
+	if err != nil || to == 0 {
+		return 0, err
+	}
+	for h := from; h <= to; h++ {
+		delete(t.usage.Hands, h)
+		if err := t.data.Delete(ctx, HandKey(t.key, h)); err != nil {
+			return h - from, err
+		}
+	}
+	return to - from + 1, nil
 }
 
 // play applies a model seat's answer to the hand in progress, or the

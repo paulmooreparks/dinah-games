@@ -92,7 +92,11 @@ A model answers with one JSON object, fenced or not. An answer with no readable 
 
 ## The extension backend
 
-Every game's extension shares one backend, which serves the actions models, tables, new-table, open, advance, move, pause, end, add-player and leave. It keeps each open table in memory and reaches models and storage only through the host services of the action it is serving: host.models and host.ask for the models, and host.data for the tables, each kept as one private document. A private document is at most 1 MiB, so a table keeps its last 40 finished hands, and it drops older ones still if a save would not otherwise fit. A six-seat game with talk between hands measures about 350 KB.
+Every game's extension shares one backend, which serves the actions models, tables, new-table, open, play, advance, move, pause, end, add-player and leave. A new table starts playing at once. Pause with "on" false takes back a pause not yet in effect, and a paused table resumes only through play, so reopening a window never resumes one by itself. The backend keeps each open table in memory and reaches models and storage only through the host services of the action it is serving: host.models and host.ask for the models, and host.data for the tables.
+
+The actions are offered to agents as well as to the window, so each declares an effect level. An action that can ask a model (new-table, play and advance) is network, because it spends the person's provider usage, and Dinah asks the person before an agent runs it. The read-only actions (models, tables and open) are read, and the rest are local.
+
+Dinah keeps at most 1,000 private documents of at most 1 MiB for an extension. A table's own document holds the game state, the hand in progress, the last finished hand and the range of finished hands it keeps. Each finished hand is a document of its own, written once when the hand ends. A six-seat game with talk between hands keeps its table document at about 14 KB, and a hand is under 10 KB. When a write would pass the document limit, the backend drops the oldest finished hands of the least recently played table first. It never drops a table's own document or a hand in progress, and a dropped hand reads as pruned. If a table's own document would still be over the size limit, it leaves out its copy of the last hand and the recent summaries, which are kept elsewhere, so that play does not stop.
 
 ## Hold 'Em's rules
 

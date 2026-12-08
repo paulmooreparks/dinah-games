@@ -118,6 +118,14 @@ func (hostData) Load(ctx context.Context, key string) ([]byte, error) {
 	return out.Document, nil
 }
 
+func (hostData) Delete(ctx context.Context, key string) error {
+	h, err := hostOf(ctx)
+	if err != nil {
+		return err
+	}
+	return h.Call(ctx, serviceData, dataInput{Op: "delete", Name: key}, nil)
+}
+
 func (hostData) Save(ctx context.Context, key string, data []byte) error {
 	h, err := hostOf(ctx)
 	if err != nil {

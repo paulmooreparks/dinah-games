@@ -1,7 +1,9 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -75,20 +77,52 @@ func (t *Table) Standings() []Standing {
 	return slices.Clone(t.s.standings)
 }
 
-// History returns a copy of every finished hand's record, with its usage.
-func (t *Table) History() []HandRecord {
+// Finished returns the number of the last finished hand, or 0.
+func (t *Table) Finished() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	out := make([]HandRecord, 0, len(t.s.history))
-	for i := range t.s.history {
-		c, err := copyRecord(&t.s.history[i])
-		if err != nil {
-			panic(err) // a record holds only plain values
-		}
-		c.Usage = copyUsage(t.usage.Hands[c.Number])
-		out = append(out, *c)
+	return t.s.finished()
+}
+
+// HandRecord returns a copy of a finished hand's record, with its usage,
+// loading it from its own document. A hand the table no longer keeps gives
+// ErrPruned.
+func (t *Table) HandRecord(ctx context.Context, number int) (HandRecord, error) {
+	t.mu.Lock()
+	first, last := t.s.first, t.s.finished()
+	var mem *HandRecord
+	if t.s.last != nil && t.s.last.record.Number == number {
+		mem = t.s.last.record
 	}
-	return out
+	usage := copyUsage(t.usage.Hands[number])
+	t.mu.Unlock()
+	if number < 1 || number > last {
+		return HandRecord{}, fmt.Errorf("there is no finished hand %d", number)
+	}
+	if first == 0 || number < first {
+		return HandRecord{}, fmt.Errorf("hand %d: %w", number, ErrPruned)
+	}
+	var rec HandRecord
+	if mem != nil {
+		c, err := copyRecord(mem)
+		if err != nil {
+			return HandRecord{}, err
+		}
+		rec = *c
+	} else {
+		raw, err := t.data.Load(ctx, HandKey(t.key, number))
+		if errors.Is(err, ErrNoTable) {
+			return HandRecord{}, fmt.Errorf("hand %d: %w", number, ErrPruned)
+		}
+		if err != nil {
+			return HandRecord{}, err
+		}
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			return HandRecord{}, fmt.Errorf("reading hand %d: %w", number, err)
+		}
+	}
+	rec.Usage = usage
+	return rec, nil
 }
 
 func (t *Table) Usage() TableUsage {
@@ -192,17 +226,12 @@ type ReplayStep struct {
 // Replay rebuilds a finished hand from its seed and moves, step by step,
 // showing only what the viewer could see at the time. A watcher of a hand
 // at which a person sat sees it as a viewer with no seat.
-func (t *Table) Replay(number int, v Viewer) ([]ReplayStep, error) {
-	t.mu.Lock()
-	if number < 1 || number > len(t.s.history) {
-		t.mu.Unlock()
-		return nil, fmt.Errorf("there is no hand %d", number)
-	}
-	rec, err := copyRecord(&t.s.history[number-1])
-	t.mu.Unlock()
+func (t *Table) Replay(ctx context.Context, number int, v Viewer) ([]ReplayStep, error) {
+	got, err := t.HandRecord(ctx, number)
 	if err != nil {
 		return nil, err
 	}
+	rec := &got
 	if v.Watcher && rec.PersonSeated {
 		v = Viewer{Seat: v.Seat}
 	}

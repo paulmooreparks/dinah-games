@@ -105,10 +105,10 @@ func TestAModelIsToldItsOwnCardsAndNoOneElses(t *testing.T) {
 			models.mu.Unlock()
 		}
 		if st.Kind == engine.StepHandOver {
-			h := tb.History()
+			h := enginetest.History(t, tb)
 			check(h[len(h)-1])
 		}
-		return len(tb.History()) == 4
+		return tb.Finished() == 4
 	}, nil)
 
 	if s := tb.Seat(2); s.Name != "Model 2" || s.Bio != "Seat 2 bluffs on Tuesdays." {

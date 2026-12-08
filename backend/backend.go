@@ -31,11 +31,21 @@ type Game struct {
 	MaxTokens int
 }
 
+// MaxDocuments is how many private documents Dinah keeps for an extension.
+const MaxDocuments = 1000
+
+// pruneSlack is how many more documents than it must a backend frees when
+// it prunes, so that it does not prune again at the very next hand.
+const pruneSlack = 10
+
 // Backend serves one game's actions.
 type Backend struct {
 	game  Game
 	seeds io.Reader
 	now   func() time.Time
+
+	// MaxDocuments is the store's document limit; New sets MaxDocuments.
+	MaxDocuments int
 
 	mu     sync.Mutex
 	tables map[string]*openTable
@@ -49,7 +59,7 @@ type openTable struct {
 // New makes a backend. seeds is the source of each hand's seed and of the
 // tables' IDs; the extension passes crypto/rand.Reader.
 func New(game Game, seeds io.Reader) *Backend {
-	return &Backend{game: game, seeds: seeds, now: time.Now, tables: map[string]*openTable{}}
+	return &Backend{game: game, seeds: seeds, now: time.Now, MaxDocuments: MaxDocuments, tables: map[string]*openTable{}}
 }
 
 // Handlers are the backend's actions for the SDK's Serve.
@@ -65,7 +75,7 @@ func (b *Backend) Handlers() map[string]extension.Handler {
 }
 
 // ActionNames are the actions every game's backend serves.
-var ActionNames = []string{"models", "tables", "new-table", "open", "advance", "move", "pause", "end", "add-player", "leave"}
+var ActionNames = []string{"models", "tables", "new-table", "open", "play", "advance", "move", "pause", "end", "add-player", "leave"}
 
 // Do runs one action with the host of that action.
 func (b *Backend) Do(ctx context.Context, h Caller, action string, input json.RawMessage) (any, error) {
@@ -100,10 +110,23 @@ func (b *Backend) Do(ctx context.Context, h Caller, action string, input json.Ra
 	var step *engine.Step
 	switch action {
 	case "open":
+	case "play":
+		if err := tb.Play(ctx); err != nil {
+			return nil, err
+		}
 	case "advance":
+		// A step may end a hand, which writes the hand's document.
+		if err := b.makeRoom(ctx, 1); err != nil {
+			return nil, err
+		}
 		st, err := tb.Advance(ctx, modelseat.Player{Asker: hostAsker{}, Rules: ot.rules, MaxTokens: b.game.MaxTokens})
 		if err != nil {
 			return nil, err
+		}
+		if st.Kind == engine.StepHandOver {
+			if err := b.played(ctx, ref.Table); err != nil {
+				return nil, err
+			}
 		}
 		step = &st
 	case "move":
@@ -124,12 +147,9 @@ func (b *Backend) Do(ctx context.Context, h Caller, action string, input json.Ra
 			return nil, err
 		}
 		if action == "pause" {
-			// Pause takes back a pause still waiting for the hand to end,
-			// and resumes a paused table.
+			// A pause with on false takes back a pause still waiting for
+			// the hand to end. A paused table resumes only through play.
 			err = tb.Pause(ctx, in.On)
-			if err == nil && !in.On && tb.Status() == engine.Paused {
-				err = tb.Play(ctx)
-			}
 		} else {
 			err = tb.End(ctx, in.On)
 		}
@@ -275,6 +295,7 @@ type indexEntry struct {
 	ID      string          `json:"id"`
 	Title   string          `json:"title"`
 	Created time.Time       `json:"created"`
+	Played  time.Time       `json:"played"` // when a hand last ended, for pruning
 	Game    json.RawMessage `json:"game,omitempty"`
 }
 
@@ -328,6 +349,10 @@ func (b *Backend) newTable(ctx context.Context, in newTableInput) (any, error) {
 		}
 		specs = append(specs, spec)
 	}
+	// The table's document, and the list of tables when it is the first.
+	if err := b.makeRoom(ctx, 2); err != nil {
+		return nil, err
+	}
 	var raw [12]byte
 	if _, err := io.ReadFull(b.seeds, raw[:]); err != nil {
 		return nil, err
@@ -359,12 +384,9 @@ func (b *Backend) newTable(ctx context.Context, in newTableInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	ix.Tables = append(ix.Tables, indexEntry{ID: id, Title: title, Created: b.now().UTC(), Game: in.Game})
-	doc, err := json.Marshal(ix)
-	if err != nil {
-		return nil, err
-	}
-	if err := (hostData{}).Save(ctx, indexDocument, doc); err != nil {
+	now := b.now().UTC()
+	ix.Tables = append(ix.Tables, indexEntry{ID: id, Title: title, Created: now, Played: now, Game: in.Game})
+	if err := b.writeIndex(ctx, ix); err != nil {
 		return nil, err
 	}
 	b.tables[id] = &openTable{table: tb, rules: rules}
@@ -432,4 +454,88 @@ func (b *Backend) list(ctx context.Context) (any, error) {
 		out = append(out, s)
 	}
 	return map[string]any{"tables": out}, nil
+}
+
+func (b *Backend) writeIndex(ctx context.Context, ix index) error {
+	doc, err := json.Marshal(ix)
+	if err != nil {
+		return err
+	}
+	return hostData{}.Save(ctx, indexDocument, doc)
+}
+
+// played records that a hand of a table has ended.
+func (b *Backend) played(ctx context.Context, id string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ix, err := b.readIndex(ctx)
+	if err != nil {
+		return err
+	}
+	for i := range ix.Tables {
+		if ix.Tables[i].ID == id {
+			ix.Tables[i].Played = b.now().UTC()
+		}
+	}
+	return b.writeIndex(ctx, ix)
+}
+
+// makeRoom makes sure the store can take needed more documents. When it
+// cannot, it drops the oldest finished hands of the least recently played
+// table first, then of the next, and so on. A table's own document and
+// its hand in progress are never dropped.
+func (b *Backend) makeRoom(ctx context.Context, needed int) error {
+	h, err := hostOf(ctx)
+	if err != nil {
+		return err
+	}
+	var listed dataResult
+	if err := h.Call(ctx, serviceData, dataInput{Op: "list"}, &listed); err != nil {
+		return err
+	}
+	need := len(listed.Names) + needed - b.MaxDocuments
+	if need <= 0 {
+		return nil
+	}
+	target, freed := need+pruneSlack, 0
+	b.mu.Lock()
+	ix, err := b.readIndex(ctx)
+	b.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	order := slices.Clone(ix.Tables)
+	slices.SortStableFunc(order, func(x, y indexEntry) int { return x.Played.Compare(y.Played) })
+	for _, e := range order {
+		if freed >= target {
+			break
+		}
+		ot, err := b.open(ctx, e.ID)
+		if err != nil {
+			continue
+		}
+		dropped, err := ot.table.DropOldest(ctx, target-freed)
+		freed += dropped
+		if err != nil {
+			return err
+		}
+	}
+	if freed < need {
+		return fmt.Errorf("there is no room for another document among the %d Dinah keeps for this extension", b.MaxDocuments)
+	}
+	return nil
+}
+
+// SetClock replaces the backend's clock, for tests.
+func (b *Backend) SetClock(now func() time.Time) { b.now = now }
+
+// Hand reads a finished hand of a table with the host of the calling
+// action. A hand the table no longer keeps gives engine.ErrPruned.
+func (b *Backend) Hand(ctx context.Context, h Caller, table string, number int) (engine.HandRecord, error) {
+	ctx = withHost(ctx, h)
+	ot, err := b.open(ctx, table)
+	if err != nil {
+		return engine.HandRecord{}, err
+	}
+	return ot.table.HandRecord(ctx, number)
 }

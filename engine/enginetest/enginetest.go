@@ -259,3 +259,33 @@ func Deal(t testing.TB, tb *engine.Table, players engine.Players) engine.Step {
 	t.Fatal("no hand was dealt")
 	return engine.Step{}
 }
+
+// Delete removes a document.
+func (d *MemData) Delete(_ context.Context, key string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.m, key)
+	return nil
+}
+
+// Count returns how many documents the port holds.
+func (d *MemData) Count() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.m)
+}
+
+// History loads every finished hand a table still keeps, oldest first.
+func History(t testing.TB, tb *engine.Table) []engine.HandRecord {
+	t.Helper()
+	first, last := tb.Stored()
+	var out []engine.HandRecord
+	for n := first; first > 0 && n <= last; n++ {
+		rec, err := tb.HandRecord(context.Background(), n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, rec)
+	}
+	return out
+}
