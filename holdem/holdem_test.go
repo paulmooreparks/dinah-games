@@ -705,3 +705,40 @@ func TestASavedGameIsHeldToItsChipAllowance(t *testing.T) {
 		t.Fatal("a seat numbered past 24 was accepted")
 	}
 }
+
+// TestThePlayerLeftWithChipsWins is the review's case: a player who won
+// 400 and left keeps it in the standings, the two left play for their 200,
+// and the survivor is the winner the rules report.
+func TestThePlayerLeftWithChipsWins(t *testing.T) {
+	rules := Rules{SmallBlind: 10, BigBlind: 20, StartingStack: 200}
+	game, _ := json.Marshal(holdemGame{Stacks: map[engine.SeatID]int{1: 400, 2: 100, 3: 100}})
+	for n := 0; ; n++ {
+		var seed engine.Seed
+		seed[0] = byte(n)
+		hand, _, err := rules.Deal(game, []engine.SeatID{2, 3}, seed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for len(hand.Turns()) > 0 {
+			turn := hand.Turns()[0]
+			m := engine.Move{Kind: "call"}
+			for _, o := range turn.Options {
+				if o.Ranged() {
+					m = engine.Move{Kind: o.Kind, Amount: o.Max}
+				}
+			}
+			if _, err := hand.Apply(turn, m); err != nil {
+				t.Fatal(err)
+			}
+		}
+		res, _ := hand.Result()
+		if !res.Over {
+			game = res.Game
+			continue
+		}
+		if len(res.Winners) != 1 || res.Winners[0] == 1 || !slices.Contains(res.InPlay, res.Winners[0]) {
+			t.Fatalf("the winners are %v of %+v", res.Winners, res.Standings)
+		}
+		return
+	}
+}

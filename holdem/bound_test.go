@@ -113,7 +113,8 @@ func budget(t *testing.T) (table, hand int, parts map[string]int) {
 		"lobby":     playersAtOnce * (size(t, intro) + size(t, say) + 2),
 		"talkDue":   playersAtOnce * (numberWidth + 1),
 		"settings": size(t, engine.Settings{Pace: math.MaxInt64, TurnLimit: math.MaxInt64, UsageCapUnit: esc(capUnitBytes),
-			UsageCap: -math.MaxFloat64, TalkBetweenHands: true}),
+			UsageCap: -math.MaxFloat64, TalkBetweenHands: true, HandLimit: engine.MaxHandLimit}),
+		"winners":         seatsEver * (numberWidth + 1),
 		"meta":            6*titleRunes + gameSettings + 200,
 		"hand: seed":      size(t, seed),
 		"hand: game":      gameState,
@@ -143,7 +144,7 @@ func budget(t *testing.T) (table, hand int, parts map[string]int) {
 // hand's document, to be under Dinah's 1 MiB limit.
 func TestASavedTableIsBoundedWellUnderTheDocumentLimit(t *testing.T) {
 	table, hand, parts := budget(t)
-	for _, k := range []string{"seats", "standings", "game", "usage", "recent", "lobby", "talkDue", "settings", "meta",
+	for _, k := range []string{"seats", "standings", "winners", "game", "usage", "recent", "lobby", "talkDue", "settings", "meta",
 		"hand: seed", "hand: game", "hand: seats", "hand: moves", "hand: talk", "hand: fallback", "hand: lobby", "hand: seed note", "overhead"} {
 		t.Logf("%-16s %7d bytes", k, parts[k])
 	}

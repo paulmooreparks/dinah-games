@@ -270,6 +270,9 @@ type settingsInput struct {
 	UsageCap         float64 `json:"usageCap,omitempty"`
 	UsageCapUnit     string  `json:"usageCapUnit,omitempty"`
 	TalkBetweenHands bool    `json:"talkBetweenHands,omitempty"`
+	// HandLimit ends the game after that many hands; 0 is none, and when
+	// it is left out the game's own default applies.
+	HandLimit *int `json:"handLimit,omitempty"`
 }
 
 type newTableInput struct {
@@ -371,6 +374,10 @@ func (b *Backend) newTable(ctx context.Context, in newTableInput) (any, error) {
 		UsageCap:         in.Settings.UsageCap,
 		UsageCapUnit:     in.Settings.UsageCapUnit,
 		TalkBetweenHands: in.Settings.TalkBetweenHands,
+		HandLimit:        engine.DefaultHandLimit(rules),
+	}
+	if in.Settings.HandLimit != nil {
+		settings.HandLimit = *in.Settings.HandLimit
 	}
 	// A new table starts playing; the window then calls advance. Its one
 	// write goes through the store, which makes room for it.

@@ -62,7 +62,7 @@ func (t *Table) Seats() []Seat {
 func (t *Table) Partnerships() [][]SeatID {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.rules.Partnerships(t.s.activeSeats())
+	return t.s.partnerships(t.rules)
 }
 
 func (t *Table) Status() Status {
@@ -166,6 +166,7 @@ type tableView struct {
 	Seats        []Seat          `json:"seats"`
 	Partnerships [][]SeatID      `json:"partnerships,omitempty"`
 	Standings    []Standing      `json:"standings,omitempty"`
+	Winners      []SeatID        `json:"winners,omitempty"`
 	Usage        TableUsage      `json:"usage"`
 	HandNo       int             `json:"hand,omitempty"`
 	Hand         json.RawMessage `json:"view,omitempty"`
@@ -183,8 +184,8 @@ func (t *Table) View(v Viewer) json.RawMessage {
 	defer t.mu.Unlock()
 	s := t.s
 	v = t.viewer(v)
-	out := tableView{Game: t.rules.Name(), Status: s.status, Settings: s.settings, Standings: s.standings,
-		Usage: t.usageOut(), Pausing: s.pauseAsked, Ending: s.endAsked, Partnerships: t.rules.Partnerships(s.activeSeats())}
+	out := tableView{Game: t.rules.Name(), Status: s.status, Settings: s.settings, Standings: s.standings, Winners: s.winners,
+		Usage: t.usageOut(), Pausing: s.pauseAsked, Ending: s.endAsked, Partnerships: s.partnerships(t.rules)}
 	for _, seat := range s.seats {
 		out.Seats = append(out.Seats, t.seatOut(seat))
 	}
@@ -292,4 +293,13 @@ func (t *Table) Info() TableInfo {
 	defer t.mu.Unlock()
 	s := t.s
 	return TableInfo{Meta: slices.Clone(s.meta), Finished: s.finished(), Hands: s.hands, Playing: s.current != nil, Played: s.played}
+}
+
+// partnerships asks the rules for the partnerships of the seated players,
+// with the game so far when the rules need it. The caller holds the lock.
+func (s *state) partnerships(rules Rules) [][]SeatID {
+	if g, ok := rules.(GamePartnerships); ok {
+		return g.PartnershipsOf(s.game, s.activeSeats())
+	}
+	return rules.Partnerships(s.activeSeats())
 }

@@ -434,3 +434,29 @@ func TestGameSettingsAreHeldToPortableLimits(t *testing.T) {
 		t.Fatalf("the manifest's maxima are %+v", p)
 	}
 }
+
+// TestTheHandLimitIsATableSetting opens Hold 'Em tables with no hand limit
+// by default, with a limit set, and with one over the maximum.
+func TestTheHandLimitIsATableSetting(t *testing.T) {
+	dinah := newStandInDinah(t)
+	b := backend.New(Game, seeds())
+	plain := do(t, b, dinah, "new-table", `{"title": "T", "seats": `+twoModels+`}`)
+	if strings.Contains(fmt.Sprint(plain["view"]), "handLimit") {
+		t.Fatalf("Hold 'Em has a hand limit by default: %v", plain["view"])
+	}
+	limited := do(t, b, dinah, "new-table", `{"title": "T", "settings": {"handLimit": 2}, "seats": `+twoModels+`}`)
+	id := limited["table"].(string)
+	for guard := 0; guard < 500; guard++ {
+		out := do(t, b, dinah, "advance", `{"table": "`+id+`"}`)
+		if out["step"].(map[string]any)["status"] == "finished" {
+			view := out["view"].(map[string]any)
+			if view["hand"].(float64) != 2 || view["winners"] == nil {
+				t.Fatalf("the game ended at hand %v with winners %v", view["hand"], view["winners"])
+			}
+			break
+		}
+	}
+	if _, err := b.Do(bg, dinah.host(), "new-table", json.RawMessage(`{"title": "T", "settings": {"handLimit": 1001}, "seats": `+twoModels+`}`)); err == nil {
+		t.Fatal("a hand limit over the maximum was accepted")
+	}
+}

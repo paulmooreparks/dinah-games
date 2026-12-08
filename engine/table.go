@@ -138,6 +138,46 @@ type Settings struct {
 	// TalkBetweenHands asks each model seat for a line of talk after every
 	// hand. It costs a model call per seat per hand, so it is off by default.
 	TalkBetweenHands bool `json:"talkBetweenHands,omitempty"`
+	// HandLimit, when above zero, ends the game at the end of the hand
+	// that reaches it, so a game whose rules do not force an end still
+	// ends. DefaultHandLimit gives each game's default.
+	HandLimit int `json:"handLimit,omitempty"`
+}
+
+// MaxHandLimit is the largest hand limit a table may have.
+const MaxHandLimit = 1000
+
+// HandLimiter is implemented by rules that set a default hand limit for
+// their tables, such as Spades, whose standard rules do not force an end.
+type HandLimiter interface {
+	DefaultHandLimit() int
+}
+
+// DefaultHandLimit returns a game's default hand limit, or 0 for none.
+func DefaultHandLimit(rules Rules) int {
+	if l, ok := rules.(HandLimiter); ok {
+		return l.DefaultHandLimit()
+	}
+	return 0
+}
+
+// Winners returns the seats with the highest score in the standings; when
+// several are level, they share the win.
+func Winners(standings []Standing) []SeatID {
+	if len(standings) == 0 {
+		return nil
+	}
+	best := standings[0].Score
+	for _, s := range standings[1:] {
+		best = max(best, s.Score)
+	}
+	var out []SeatID
+	for _, s := range standings {
+		if s.Score == best {
+			out = append(out, s.Seat)
+		}
+	}
+	return out
 }
 
 // SeatSpec describes a seat to add.
@@ -289,6 +329,7 @@ type state struct {
 	endAsked   bool
 	game       json.RawMessage
 	standings  []Standing
+	winners    []SeatID        // when the game has finished
 	hands      int             // hands dealt, the one in progress included
 	recent     []HandSummary   // the last few finished hands, for requests
 	played     time.Time       // when a hand last ended
@@ -393,6 +434,7 @@ type savedTable struct {
 	EndAsked   bool            `json:"endAsked,omitempty"`
 	Game       json.RawMessage `json:"game,omitempty"`
 	Standings  []Standing      `json:"standings,omitempty"`
+	Winners    []SeatID        `json:"winners,omitempty"`
 	Hands      int             `json:"hands,omitempty"`
 	Recent     []HandSummary   `json:"recent,omitempty"`
 	Played     time.Time       `json:"played,omitempty"` // when a hand last ended
@@ -414,6 +456,9 @@ func NewTable(ctx context.Context, data Data, id string, rules Rules, settings S
 // table or nothing. meta is the owner's own record, kept with the table.
 // The seats are checked as AddSeat checks them, before anything is written.
 func CreateTable(ctx context.Context, data Data, id string, rules Rules, settings Settings, seeds io.Reader, meta json.RawMessage, seats []SeatSpec, play bool) (*Table, error) {
+	if settings.HandLimit < 0 || settings.HandLimit > MaxHandLimit {
+		return nil, fmt.Errorf("a hand limit is from 0, for none, to %d", MaxHandLimit)
+	}
 	t := &Table{id: id, now: time.Now, data: data, rules: rules, seeds: seeds, usage: newUsageBook()}
 	s := &state{settings: settings, status: Paused, meta: slices.Clone(meta)}
 	for _, spec := range seats {
@@ -482,7 +527,7 @@ func OpenTable(ctx context.Context, data Data, id string, rules Rules, seeds io.
 		return nil, fmt.Errorf("reading the table: %w", err)
 	}
 	s := &state{settings: sv.Settings, seats: sv.Seats, status: sv.Status, pauseAsked: sv.PauseAsked, endAsked: sv.EndAsked,
-		game: sv.Game, standings: sv.Standings, hands: sv.Hands, recent: sv.Recent, lobby: sv.Lobby, talkDue: sv.TalkDue,
+		game: sv.Game, standings: sv.Standings, winners: sv.Winners, hands: sv.Hands, recent: sv.Recent, lobby: sv.Lobby, talkDue: sv.TalkDue,
 		played: sv.Played, meta: sv.Meta}
 	if sv.Current != nil {
 		h, err := Rebuild(rules, sv.Current, nil)
@@ -521,7 +566,7 @@ func OpenTable(ctx context.Context, data Data, id string, rules Rules, seeds io.
 // only the table's owner can read it. The caller holds the lock.
 func (t *Table) save(ctx context.Context, s *state) error {
 	sv := savedTable{Settings: s.settings, Seats: s.seats, Status: s.status, PauseAsked: s.pauseAsked, EndAsked: s.endAsked,
-		Game: s.game, Standings: s.standings, Hands: s.hands, Recent: s.recent, Lobby: s.lobby, TalkDue: s.talkDue,
+		Game: s.game, Standings: s.standings, Winners: s.winners, Hands: s.hands, Recent: s.recent, Lobby: s.lobby, TalkDue: s.talkDue,
 		Played: s.played, Meta: s.meta, Usage: t.usage}
 	if s.current != nil {
 		sv.Current = s.current.record
@@ -712,7 +757,7 @@ func (t *Table) End(ctx context.Context, on bool) error {
 	return t.change(ctx, func(s *state) error {
 		s.endAsked = on
 		if on && s.current == nil {
-			s.status = Finished
+			s.finish(nil)
 		}
 		return nil
 	})
@@ -989,7 +1034,8 @@ func (t *Table) betweenHands(ctx context.Context) (Step, error) {
 		err := s.startHand(t.rules, t.seeds)
 		switch {
 		case errors.Is(err, ErrGameOver):
-			s.status, kind = Finished, StepStopped
+			s.finish(nil)
+			kind = StepStopped
 			return nil
 		case errors.Is(err, ErrNeedPlayers):
 			s.status, kind = Paused, StepStopped
@@ -1173,7 +1219,7 @@ func (s *state) activeSeats() []SeatID {
 func (s *state) stopBetweenHands(capReached bool) bool {
 	switch {
 	case s.endAsked:
-		s.status = Finished
+		s.finish(nil)
 	case s.pauseAsked, capReached:
 		s.status = Paused
 	default:
@@ -1249,8 +1295,13 @@ func (s *state) endHand(now time.Time) *HandRecord {
 			seat.Left, seat.Leaving = true, false
 		}
 	}
-	if res.Over || s.endAsked {
-		s.status = Finished
+	switch {
+	case res.Over:
+		// The game ended under its own rules, which say who won, even on
+		// the hand that also reaches the limit.
+		s.finish(res.Winners)
+	case s.endAsked || (s.settings.HandLimit > 0 && rec.Number >= s.settings.HandLimit):
+		s.finish(nil)
 	}
 	if s.settings.TalkBetweenHands && s.status != Finished {
 		for _, seat := range s.seats {
@@ -1361,4 +1412,32 @@ func copyUsageMap(m map[string]float64) map[string]float64 {
 		out[k] = v
 	}
 	return out
+}
+
+// finish ends the game for good, with the standings highest score first.
+//
+// The winners are those the rules give, when the game ended under its own
+// rules. When the table ended it, at the hand limit or with End Game, they
+// are the seats still in play with the highest score: a seat that left
+// stays in the standings but can never be a winner.
+func (s *state) finish(ruled []SeatID) {
+	s.status = Finished
+	s.standings = slices.Clone(s.standings)
+	slices.SortStableFunc(s.standings, func(a, b Standing) int {
+		if a.Score != b.Score {
+			return b.Score - a.Score
+		}
+		return int(a.Seat - b.Seat)
+	})
+	if ruled != nil {
+		s.winners = slices.Clone(ruled)
+		return
+	}
+	var eligible []Standing
+	for _, st := range s.standings {
+		if seat := s.seat(st.Seat); seat != nil && !seat.Left {
+			eligible = append(eligible, st)
+		}
+	}
+	s.winners = Winners(eligible)
 }

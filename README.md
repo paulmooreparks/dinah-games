@@ -20,8 +20,9 @@ The engine is game-neutral, and each game is a package of rules on top of it (Ta
 | `holdem` | No-Limit Texas Hold 'Em's rules, its hand evaluator and how it describes a hand to a model |
 | `holdem/extension` | The Hold 'Em extension's manifest and game settings |
 | `holdem/cmd/dinah-holdem` | The Hold 'Em extension's backend program |
+| `spades` | Partnership Spades for four players, as Pagat.com describes the standard game |
 
-*Note.* The manifest is a draft until the extension SDK release that adds the models.ask and data.private permissions. The extension's pages are not yet built.
+*Note.* The manifest is a draft until the extension SDK release that adds the models.ask and data.private permissions. The extension's pages are not yet built. Spades has its rules only so far, with no extension yet.
 
 The design, and the reasons for it, are in [docs/design.md](docs/design.md).
 

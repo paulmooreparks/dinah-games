@@ -783,5 +783,9 @@ func (h *holdemHand) Result() (engine.Result, bool) {
 		}
 	}
 	res.Over = len(res.InPlay) < 2
+	if res.Over {
+		// The player left with chips has won.
+		res.Winners = slices.Clone(res.InPlay)
+	}
 	return res, true
 }

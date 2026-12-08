@@ -231,12 +231,22 @@ type Result struct {
 	Game json.RawMessage
 	// InPlay lists the seats that can be dealt another hand.
 	InPlay []SeatID
-	// Over is set when the game has ended.
+	// Over is set when the game has ended under its own rules.
 	Over bool
+	// Winners, when the game is over, are the seats that won it under its
+	// own rules. The table uses them as they are.
+	Winners []SeatID
 	// Standings lists every seat the game has had, those who left included.
 	Standings []Standing
 	// Summary is what everyone may see of the hand's end.
 	Summary json.RawMessage
+}
+
+// GamePartnerships is implemented by rules whose partnerships depend on
+// the game so far, such as Spades, where a player who joins takes a vacant
+// place in a partnership. The table prefers it to Rules.Partnerships.
+type GamePartnerships interface {
+	PartnershipsOf(game json.RawMessage, seats []SeatID) [][]SeatID
 }
 
 // Standing is a seat's place in the game: its chips or score, and whether
