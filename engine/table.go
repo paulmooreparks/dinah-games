@@ -95,6 +95,19 @@ const MaxTalkPerHand = 50
 // MaxTalk is the longest line of talk kept, in bytes.
 const MaxTalk = 200
 
+// MaxFallbackDetail bounds the private detail a hand keeps about the moves
+// the table made for seats, in bytes as stored. Each such detail is at
+// most 300 bytes before it is escaped as JSON, but a game whose hands have
+// hundreds of decisions could keep hundreds of them, so the bound is on
+// the hand's total, whatever its number of decisions.
+const MaxFallbackDetail = 16 << 10
+
+// DocumentBudget is the most a game's saved table or hand may reach at its
+// worst: three quarters of Dinah's 1 MiB document limit, leaving room for
+// the engine to grow. Every game's size budget test holds its worst case
+// under it.
+const DocumentBudget = 768 << 10
+
 // maxUnits is how many usage units a table counts, and maxUnitName the
 // longest unit name, in bytes. Providers report one or two.
 const (
@@ -1315,6 +1328,45 @@ func (s *state) startHand(rules Rules, seeds io.Reader) error {
 	return nil
 }
 
+// NoteFallback records in a hand a move the table made for a seat, before
+// the move itself is added: the public reason, which everyone sees, and the
+// private detail, which only the seat sees. The detail is kept while the
+// hand's kept detail stays within MaxFallbackDetail. Once a detail does not
+// fit, it and every later one in the hand are dropped, and the seat gets a
+// private fallback-detail-dropped note in its place, so the public reason
+// and every other seat's view are the same either way. The table calls this
+// for every move it makes for a seat; a test that builds a hand record by
+// hand calls it too, so that its record keeps the same budget.
+func NoteFallback(rec *HandRecord, seat SeatID, move Move, public, detail string) {
+	at := len(rec.Moves)
+	pub, _ := json.Marshal(map[string]string{"move": describeMove(move), "reason": public})
+	addNote(rec, at, Event{Kind: "fallback", Seat: seat, Audience: Everyone, Detail: pub})
+	if detail == "" {
+		return
+	}
+	priv, _ := json.Marshal(map[string]string{"detail": detail})
+	kept, dropped := fallbackDetailIn(rec)
+	if dropped || kept+len(priv) > MaxFallbackDetail {
+		addNote(rec, at, Event{Kind: "fallback-detail-dropped", Seat: seat, Audience: OnlySeats(seat)})
+		return
+	}
+	addNote(rec, at, Event{Kind: "fallback-detail", Seat: seat, Audience: OnlySeats(seat), Detail: priv})
+}
+
+// fallbackDetailIn returns the bytes of private fallback detail a hand has
+// kept, and whether it has dropped any.
+func fallbackDetailIn(rec *HandRecord) (kept int, dropped bool) {
+	for _, n := range rec.Notes {
+		switch n.Event.Kind {
+		case "fallback-detail":
+			kept += len(n.Event.Detail)
+		case "fallback-detail-dropped":
+			dropped = true
+		}
+	}
+	return kept, dropped
+}
+
 // addNote adds a line of the table's own to a hand's log, kept with the
 // hand since replaying the rules does not make it.
 func addNote(rec *HandRecord, at int, e Event) {
@@ -1411,12 +1463,7 @@ func (s *state) apply(turn Turn, a Answer, public, detail string) error {
 	fallback := public != ""
 	if fallback {
 		a.Say = ""
-		pub, _ := json.Marshal(map[string]string{"move": describeMove(a.Move), "reason": public})
-		addNote(rec, len(rec.Moves), Event{Kind: "fallback", Seat: turn.Seat, Audience: Everyone, Detail: pub})
-		if detail != "" {
-			priv, _ := json.Marshal(map[string]string{"detail": detail})
-			addNote(rec, len(rec.Moves), Event{Kind: "fallback-detail", Seat: turn.Seat, Audience: OnlySeats(turn.Seat), Detail: priv})
-		}
+		NoteFallback(rec, turn.Seat, a.Move, public, detail)
 		if seat != nil {
 			seat.Faults++
 		}

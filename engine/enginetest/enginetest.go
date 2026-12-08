@@ -310,3 +310,16 @@ func (d *MemData) Names() []string {
 	slices.Sort(out)
 	return out
 }
+
+// FallbackNotesBound is the most the notes of n moves made for seats can
+// take in a hand's record, for a game's size budget. public is the largest
+// public fallback note the game can have, seat the widest seat number, and
+// noteSize gives a note's size as stored. Each move has its public note and
+// either its private detail or a marker that the detail was dropped, and
+// the details kept add up to no more than engine.MaxFallbackDetail.
+func FallbackNotesBound(n int, public engine.Event, seat engine.SeatID, noteSize func(engine.Event) int) int {
+	marker := noteSize(engine.Event{Kind: "fallback-detail-dropped", Seat: seat, Audience: engine.OnlySeats(seat)})
+	empty := json.RawMessage(`{"detail":""}`)
+	kept := noteSize(engine.Event{Kind: "fallback-detail", Seat: seat, Audience: engine.OnlySeats(seat), Detail: empty}) - len(empty)
+	return n*(noteSize(public)+max(marker, kept)) + engine.MaxFallbackDetail
+}

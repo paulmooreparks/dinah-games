@@ -95,7 +95,6 @@ func budget(t *testing.T) (table, hand int, parts map[string]int) {
 	intro := event("introduce", map[string]string{"name": esc(nameBytes), "bio": esc(bioBytes)}, engine.Everyone)
 	say := event("say", map[string]string{"text": esc(talkBytes)}, engine.Everyone)
 	fallback := event("fallback", map[string]string{"move": "check", "reason": "answered with a move that is not allowed"}, engine.Everyone)
-	detail := event("fallback-detail", map[string]string{"detail": esc(detailBytes)}, engine.OnlySeats(seatsEver))
 	seedNote := event("seed", map[string]string{"seed": strings.Repeat("f", 64)}, engine.Everyone)
 	note := func(e engine.Event) int { return size(t, engine.Note{At: -maxMoves(), Event: e}) + 1 }
 	move := size(t, engine.RecordedMove{Seat: seatsEver, Hand: seatsEver, Move: engine.Move{Kind: "raise", Amount: allChips}, Fallback: true}) + 1
@@ -121,7 +120,7 @@ func budget(t *testing.T) (table, hand int, parts map[string]int) {
 		"hand: seats":     playersAtOnce * (numberWidth + 1),
 		"hand: moves":     maxMoves() * move,
 		"hand: talk":      talkLines * note(say),
-		"hand: fallback":  fallbackMoves * (note(fallback) + note(detail)),
+		"hand: fallback":  enginetest.FallbackNotesBound(fallbackMoves, fallback, seatsEver, note),
 		"hand: lobby":     playersAtOnce * (note(intro) + note(say)),
 		"hand: seed note": note(seedNote),
 		"overhead":        4096, // the field names, brackets and the small fields
@@ -141,16 +140,17 @@ func budget(t *testing.T) (table, hand int, parts map[string]int) {
 
 // TestASavedTableIsBoundedWellUnderTheDocumentLimit adds up each part of a
 // saved table at its largest, and requires the sum, and that of a finished
-// hand's document, to be under Dinah's 1 MiB limit.
+// hand's document, to be under the engine's document budget, three quarters
+// of Dinah's 1 MiB limit.
 func TestASavedTableIsBoundedWellUnderTheDocumentLimit(t *testing.T) {
 	table, hand, parts := budget(t)
 	for _, k := range []string{"seats", "standings", "winners", "game", "usage", "recent", "lobby", "talkDue", "settings", "meta",
 		"hand: seed", "hand: game", "hand: seats", "hand: moves", "hand: talk", "hand: fallback", "hand: lobby", "hand: seed note", "overhead"} {
 		t.Logf("%-16s %7d bytes", k, parts[k])
 	}
-	t.Logf("a table is at most %d bytes and a finished hand %d, against a limit of %d; a hand has at most %d moves", table, hand, 1<<20, maxMoves())
-	if table >= 1<<20 || hand >= 1<<20 {
-		t.Fatalf("the bound of %d bytes for a table, or %d for a hand, is not under 1 MiB", table, hand)
+	t.Logf("a table is at most %d bytes and a finished hand %d, against a budget of %d; a hand has at most %d moves", table, hand, engine.DocumentBudget, maxMoves())
+	if table >= engine.DocumentBudget || hand >= engine.DocumentBudget {
+		t.Fatalf("the bound of %d bytes for a table, or %d for a hand, is not under the budget of %d", table, hand, engine.DocumentBudget)
 	}
 }
 
@@ -221,11 +221,10 @@ func TestTheFullestTableFitsItsBudget(t *testing.T) {
 	for i := 0; i < talkLines; i++ {
 		rec.Notes = append(rec.Notes, engine.Note{At: i % len(rec.Moves), Event: event("say", 19, map[string]string{"text": esc(talkBytes)}, engine.Everyone)})
 	}
+	// The notes of moves made for a seat, through the engine's own function,
+	// so that the hand's detail budget applies as it does at a table.
 	for i := 0; i < fallbackMoves; i++ {
-		at := i % len(rec.Moves)
-		rec.Notes = append(rec.Notes,
-			engine.Note{At: at, Event: event("fallback", 21, map[string]string{"move": "check", "reason": "answered with a move that is not allowed"}, engine.Everyone)},
-			engine.Note{At: at, Event: event("fallback-detail", 21, map[string]string{"detail": esc(detailBytes)}, engine.OnlySeats(21))})
+		engine.NoteFallback(&rec, 21, engine.Move{Kind: "check"}, "answered with a move that is not allowed", esc(detailBytes))
 	}
 
 	units := maxUnits()

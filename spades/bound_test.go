@@ -71,8 +71,8 @@ func event(kind string, seat engine.SeatID, detail any, audience engine.Audience
 
 // TestASavedSpadesTableIsBoundedUnderTheDocumentLimit budgets each bounded
 // part of a saved Spades table at its largest, requires the sum to be under
-// Dinah's 1 MiB limit, then fills every part, saves the table and checks it
-// fits the budget.
+// the engine's document budget, three quarters of Dinah's 1 MiB limit, then
+// fills every part, saves the table and checks it fits the budget.
 func TestASavedSpadesTableIsBoundedUnderTheDocumentLimit(t *testing.T) {
 	g := maxGame()
 	seat := engine.Seat{ID: seatsEver, Kind: engine.ModelSeat, Name: esc(nameBytes), Bio: esc(bioBytes), Provider: esc(textBytes),
@@ -83,7 +83,6 @@ func TestASavedSpadesTableIsBoundedUnderTheDocumentLimit(t *testing.T) {
 	intro := event("introduce", seatsEver, map[string]string{"name": esc(nameBytes), "bio": esc(bioBytes)}, engine.Everyone)
 	say := event("say", seatsEver, map[string]string{"text": esc(talkBytes)}, engine.Everyone)
 	fallback := event("fallback", seatsEver, map[string]string{"move": "play As", "reason": "answered with a move that is not allowed"}, engine.Everyone)
-	detail := event("fallback-detail", seatsEver, map[string]string{"detail": esc(detailBytes)}, engine.OnlySeats(seatsEver))
 	seedNote := event("seed", 0, map[string]string{"seed": strings.Repeat("f", 64)}, engine.Everyone)
 	note := func(e engine.Event) int { return size(t, engine.Note{At: -decisions, Event: e}) + 1 }
 	move := max(size(t, engine.RecordedMove{Seat: seatsEver, Hand: seatsEver, Move: engine.Move{Kind: "play", Value: "As"}, Fallback: true}),
@@ -110,7 +109,7 @@ func TestASavedSpadesTableIsBoundedUnderTheDocumentLimit(t *testing.T) {
 		"hand: seats":    positions * (numberWidth + 1),
 		"hand: moves":    decisions * move,
 		"hand: talk":     talkLines * note(say),
-		"hand: fallback": decisions * (note(fallback) + note(detail)),
+		"hand: fallback": enginetest.FallbackNotesBound(decisions, fallback, seatsEver, note),
 		"hand: lobby":    positions * (note(intro) + note(say)),
 		"seed note":      note(seedNote),
 		"overhead":       4096,
@@ -120,8 +119,8 @@ func TestASavedSpadesTableIsBoundedUnderTheDocumentLimit(t *testing.T) {
 		budget += v
 	}
 	t.Logf("a Spades table is at most %d bytes", budget)
-	if budget >= 1<<20 {
-		t.Fatalf("the Spades budget of %d bytes is not under 1 MiB", budget)
+	if budget >= engine.DocumentBudget {
+		t.Fatalf("the Spades budget of %d bytes is not under the engine's document budget of %d", budget, engine.DocumentBudget)
 	}
 
 	// The fullest table: every part at its largest, and a hand in progress
@@ -144,9 +143,7 @@ func TestASavedSpadesTableIsBoundedUnderTheDocumentLimit(t *testing.T) {
 		turn := h.Turns()[0]
 		m := turn.Canonical(h.Fallback(turn))
 		at := len(rec.Moves)
-		rec.Notes = append(rec.Notes,
-			engine.Note{At: at, Event: event("fallback", turn.Seat, map[string]string{"move": "play As", "reason": "answered with a move that is not allowed"}, engine.Everyone)},
-			engine.Note{At: at, Event: event("fallback-detail", turn.Seat, map[string]string{"detail": esc(detailBytes)}, engine.OnlySeats(turn.Seat))})
+		engine.NoteFallback(&rec, turn.Seat, m, "answered with a move that is not allowed", esc(detailBytes))
 		if at < talkLines {
 			rec.Notes = append(rec.Notes, engine.Note{At: at, Event: event("say", turn.Seat, map[string]string{"text": esc(talkBytes)}, engine.Everyone)})
 		}
