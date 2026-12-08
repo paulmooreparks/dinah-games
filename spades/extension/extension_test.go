@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	sdk "github.com/paulmooreparks/dinah-extension-go"
 	"math/rand/v2"
 	"regexp"
 	"slices"
@@ -50,12 +51,16 @@ func TestTheManifestSharesTheActionsAndEffectLevels(t *testing.T) {
 	var names []string
 	for _, a := range m.Actions {
 		names = append(names, a.Name)
-		if a.Effect != want[a.Name] || (a.Effect == "read") != (a.Replay == "pure") {
+		pure := a.Effect == "read" && !sdk.Effectful(a.Permissions)
+		if a.Effect != want[a.Name] || pure != (a.Replay == "pure") || !slices.Equal(a.Permissions, backend.Permissions[a.Name]) {
 			t.Fatalf("%s declares %q with replay %q", a.Name, a.Effect, a.Replay)
 		}
 	}
 	if !slices.Equal(names, backend.ActionNames) || len(want) != len(names) {
 		t.Fatalf("the actions %v differ from the backend's %v", names, backend.ActionNames)
+	}
+	if !slices.Equal(m.Permissions, []string{"models.ask", "data.private"}) {
+		t.Fatalf("the manifest asks for %v", m.Permissions)
 	}
 	if m.ID != ID || m.Backends["windows"] != "bin/dinah-spades.exe" {
 		t.Fatalf("the manifest's identity is %s, %v", m.ID, m.Backends)

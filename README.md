@@ -25,7 +25,7 @@ The engine is game-neutral, and each game is a package of rules on top of it (Ta
 | `spades/extension` | The Spades extension's identity |
 | `spades/cmd/dinah-spades` | The Spades extension's backend program |
 
-*Note.* The manifests are drafts until the extension SDK release that adds the models.ask and data.private permissions. The extensions' pages are not yet built.
+*Note.* Both manifests declare the models.ask and data.private permissions, which the extension SDK accepts from v0.1.4. The extensions' pages are not yet built.
 
 The design, and the reasons for it, are in [docs/design.md](docs/design.md).
 

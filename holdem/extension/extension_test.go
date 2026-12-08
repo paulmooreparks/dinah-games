@@ -180,14 +180,14 @@ func TestTheManifestValidatesAndMatchesTheBackend(t *testing.T) {
 	var names []string
 	for _, a := range m.Actions {
 		names = append(names, a.Name)
-		if _, ok := DraftPermissions[a.Name]; !ok {
+		if _, ok := Permissions[a.Name]; !ok {
 			t.Fatalf("action %s has no draft permissions", a.Name)
 		}
 	}
 	if !slices.Equal(names, backend.ActionNames) {
 		t.Fatalf("the manifest's actions %v differ from the backend's %v", names, backend.ActionNames)
 	}
-	if len(DraftPermissions) != len(names) {
+	if len(Permissions) != len(names) {
 		t.Fatal("a draft permission belongs to no action")
 	}
 }
@@ -210,7 +210,9 @@ func TestEachActionDeclaresItsEffect(t *testing.T) {
 		if a.Effect != want[a.Name] {
 			t.Fatalf("%s declares %q, want %q", a.Name, a.Effect, want[a.Name])
 		}
-		if (a.Effect == "read") != (a.Replay == "pure") {
+		// A read action is pure unless it needs models.ask, which the SDK
+		// counts as effectful: listing the models needs it.
+		if pure := a.Effect == "read" && !sdk.Effectful(a.Permissions); pure != (a.Replay == "pure") {
 			t.Fatalf("%s is %s with replay %s", a.Name, a.Effect, a.Replay)
 		}
 	}
@@ -458,5 +460,28 @@ func TestTheHandLimitIsATableSetting(t *testing.T) {
 	}
 	if _, err := b.Do(bg, dinah.host(), "new-table", json.RawMessage(`{"title": "T", "settings": {"handLimit": 1001}, "seats": `+twoModels+`}`)); err == nil {
 		t.Fatal("a hand limit over the maximum was accepted")
+	}
+}
+
+// TestTheManifestDeclaresItsPermissions checks that the manifest asks for
+// models.ask and data.private, and gives each action exactly the ones it
+// needs, so that Dinah lets each action call only its own host services.
+func TestTheManifestDeclaresItsPermissions(t *testing.T) {
+	m := Manifest()
+	if !slices.Equal(m.Permissions, []string{"models.ask", "data.private"}) {
+		t.Fatalf("the manifest asks for %v", m.Permissions)
+	}
+	want := map[string][]string{
+		"models": {"models.ask"}, "advance": {"models.ask", "data.private"},
+		"tables": {"data.private"}, "new-table": {"data.private"}, "open": {"data.private"}, "play": {"data.private"},
+		"move": {"data.private"}, "pause": {"data.private"}, "end": {"data.private"}, "add-player": {"data.private"}, "leave": {"data.private"},
+	}
+	for _, a := range m.Actions {
+		if !slices.Equal(a.Permissions, want[a.Name]) {
+			t.Fatalf("%s asks for %v, want %v", a.Name, a.Permissions, want[a.Name])
+		}
+	}
+	if err := m.Validate(); err != nil {
+		t.Fatal(err)
 	}
 }

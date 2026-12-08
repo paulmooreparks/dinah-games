@@ -2,7 +2,6 @@ package backend
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 
 	extension "github.com/paulmooreparks/dinah-extension-go"
@@ -11,10 +10,9 @@ import (
 	"github.com/paulmooreparks/dinah-games/engine/modelseat"
 )
 
-// The host services a game's backend calls, by name through Host.Call.
-// Their inputs and results have the shapes of the extension SDK's Model,
-// AskInput, AskResult, DataInput and DataResult, which the SDK adds with
-// the permissions models.ask and data.private.
+// The host services a game's backend calls through Host.Call, with the
+// extension SDK's own input and result types. They need the permissions
+// models.ask and data.private, which the SDK accepts from v0.1.4.
 const (
 	serviceModels = "host.models"
 	serviceAsk    = "host.ask"
@@ -22,49 +20,7 @@ const (
 )
 
 // Model is one of the person's configured models that can play.
-type Model struct {
-	Provider string `json:"provider"`
-	Model    string `json:"model"`
-	Name     string `json:"name"`
-	Unit     string `json:"unit"`
-	Local    bool   `json:"local"`
-}
-
-type askInput struct {
-	Provider  string `json:"provider"`
-	Model     string `json:"model"`
-	System    string `json:"system"`
-	Input     string `json:"input"`
-	JSON      bool   `json:"json,omitempty"`
-	MaxTokens int    `json:"maxTokens,omitempty"`
-}
-
-type cost struct {
-	Unit    string `json:"unit"`
-	In      int    `json:"in"`
-	Out     int    `json:"out"`
-	Unknown bool   `json:"unknown,omitempty"`
-}
-
-type askResult struct {
-	Text     string `json:"text"`
-	Provider string `json:"provider"`
-	Model    string `json:"model"`
-	Cost     cost   `json:"cost"`
-	Error    string `json:"error,omitempty"`
-}
-
-type dataInput struct {
-	Op       string          `json:"op"`
-	Name     string          `json:"name,omitempty"`
-	Document json.RawMessage `json:"document,omitempty"`
-}
-
-type dataResult struct {
-	Document json.RawMessage `json:"document,omitempty"`
-	Names    []string        `json:"names,omitempty"`
-	Found    bool            `json:"found"`
-}
+type Model = extension.Model
 
 // Caller is the part of the SDK's Host a backend uses. A test gives a
 // stand-in for Dinah behind a real Host.
@@ -106,8 +62,8 @@ func (hostData) Load(ctx context.Context, key string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out dataResult
-	if err := h.Call(ctx, serviceData, dataInput{Op: "read", Name: key}, &out); err != nil {
+	var out extension.DataResult
+	if err := h.Call(ctx, serviceData, extension.DataInput{Op: "read", Name: key}, &out); err != nil {
 		return nil, err
 	}
 	if !out.Found {
@@ -121,7 +77,7 @@ func (hostData) Delete(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	return h.Call(ctx, serviceData, dataInput{Op: "delete", Name: key}, nil)
+	return h.Call(ctx, serviceData, extension.DataInput{Op: "delete", Name: key}, nil)
 }
 
 func (hostData) Save(ctx context.Context, key string, data []byte) error {
@@ -129,7 +85,7 @@ func (hostData) Save(ctx context.Context, key string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	return h.Call(ctx, serviceData, dataInput{Op: "write", Name: key, Document: data}, nil)
+	return h.Call(ctx, serviceData, extension.DataInput{Op: "write", Name: key, Document: data}, nil)
 }
 
 // hostAsker is the model seats' way to ask a model, over host.ask.
@@ -140,8 +96,8 @@ func (hostAsker) Ask(ctx context.Context, r modelseat.Request) (modelseat.Respon
 	if err != nil {
 		return modelseat.Response{}, err
 	}
-	var out askResult
-	err = h.Call(ctx, serviceAsk, askInput{Provider: r.Provider, Model: r.Model, System: r.System, Input: r.Input, JSON: r.JSON, MaxTokens: r.MaxTokens}, &out)
+	var out extension.AskResult
+	err = h.Call(ctx, serviceAsk, extension.AskInput{Provider: r.Provider, Model: r.Model, System: r.System, Input: r.Input, JSON: r.JSON, MaxTokens: r.MaxTokens}, &out)
 	resp := modelseat.Response{Text: out.Text, Cost: modelseat.Cost{Unit: out.Cost.Unit, In: out.Cost.In, Out: out.Cost.Out, Unknown: out.Cost.Unknown}}
 	if err == nil && out.Error != "" {
 		err = errors.New(out.Error)

@@ -438,8 +438,8 @@ func names(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	var listed dataResult
-	if err := h.Call(ctx, serviceData, dataInput{Op: "list"}, &listed); err != nil {
+	var listed extension.DataResult
+	if err := h.Call(ctx, serviceData, extension.DataInput{Op: "list"}, &listed); err != nil {
 		return nil, err
 	}
 	return listed.Names, nil

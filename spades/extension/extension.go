@@ -54,6 +54,5 @@ var Identity = backend.Identity{
 	MinSeats:   4, MaxSeats: 4,
 }
 
-// Manifest is the extension's manifest, a draft until the SDK release that
-// accepts its permissions.
+// Manifest is the extension's manifest.
 func Manifest() sdk.Manifest { return backend.Manifest(Identity) }

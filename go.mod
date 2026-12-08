@@ -2,7 +2,7 @@ module github.com/paulmooreparks/dinah-games
 
 go 1.25.5
 
-require github.com/paulmooreparks/dinah-extension-go v0.1.3
+require github.com/paulmooreparks/dinah-extension-go v0.1.4
 
 require (
 	github.com/google/jsonschema-go v0.4.3 // indirect

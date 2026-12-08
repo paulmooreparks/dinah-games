@@ -68,9 +68,9 @@ func Rules(raw json.RawMessage) (engine.Rules, error) {
 // Game is Hold 'Em for the shared backend.
 var Game = backend.Game{Rules: Rules}
 
-// DraftPermissions are the permissions each action needs; see
-// backend.DraftPermissions.
-var DraftPermissions = backend.DraftPermissions
+// Permissions are the permissions each action needs; see
+// backend.Permissions.
+var Permissions = backend.Permissions
 
 // Identity is the Hold 'Em extension's own part of its manifest.
 var Identity = backend.Identity{
@@ -85,6 +85,5 @@ var Identity = backend.Identity{
 	MinSeats:   2, MaxSeats: 6,
 }
 
-// Manifest is the extension's manifest, a draft until the SDK release that
-// accepts its permissions.
+// Manifest is the extension's manifest.
 func Manifest() sdk.Manifest { return backend.Manifest(Identity) }

@@ -7,12 +7,10 @@ import (
 	sdk "github.com/paulmooreparks/dinah-extension-go"
 )
 
-// DraftPermissions are the permissions each action needs from the host
-// services that the extension SDK adds after v0.1.3: models.ask to list and
-// ask models, and data.private to keep the tables. Until a released SDK
-// accepts them, the manifest leaves them out, so it is a draft: Dinah
-// refuses those host calls from an extension that has not declared them.
-var DraftPermissions = map[string][]string{
+// Permissions are the permissions each action needs from the host:
+// models.ask to list and ask models, and data.private to keep the tables.
+// The extension SDK accepts them from v0.1.4.
+var Permissions = map[string][]string{
 	"models":     {"models.ask"},
 	"tables":     {"data.private"},
 	"new-table":  {"data.private"},
@@ -59,8 +57,8 @@ type Identity struct {
 	MinSeats, MaxSeats              int
 }
 
-// Manifest builds a game's extension manifest. It is a draft: see
-// DraftPermissions. Its two windows are the list of tables and a table.
+// Manifest builds a game's extension manifest. Its two windows are the list
+// of tables and a table.
 func Manifest(id Identity) sdk.Manifest {
 	m := sdk.Manifest{
 		ID: id.ID, Version: id.Version, Contract: 1,
@@ -68,14 +66,18 @@ func Manifest(id Identity) sdk.Manifest {
 		Description: id.Description,
 		Publisher:   sdk.Publisher{Name: "Paul Parks"},
 		Backends:    map[string]string{"windows": "bin/" + id.Binary + ".exe", "linux": "bin/" + id.Binary, "darwin": "bin/" + id.Binary + "-darwin"},
+		Permissions: []string{sdk.PermissionModelsAsk, sdk.PermissionDataPrivate},
 		Views: []sdk.View{
 			{ID: "tables", Title: id.TablesTitle, Glyph: id.Glyph, Page: "web/tables.html"},
 			{ID: "table", Title: id.TableTitle, Glyph: id.Glyph, Page: "web/table.html"},
 		},
 	}
 	for _, a := range actions {
+		// A read-only action may be replayed, unless it needs a permission
+		// the SDK counts as effectful: listing models needs models.ask, the
+		// permission that also asks them, so it runs once like the rest.
 		replay := "once"
-		if a.effect == sdk.EffectRead {
+		if a.effect == sdk.EffectRead && !sdk.Effectful(Permissions[a.name]) {
 			replay = "pure"
 		}
 		description, input := a.description, a.input
@@ -86,7 +88,7 @@ func Manifest(id Identity) sdk.Manifest {
 			input = fmt.Sprintf(input, id.GameSchema, id.MinSeats, id.MaxSeats)
 		}
 		m.Actions = append(m.Actions, sdk.Action{Name: a.name, Title: a.title, Description: description,
-			InputSchema: json.RawMessage(input), OutputSchema: json.RawMessage(`{"type":"object"}`), Replay: replay, Effect: a.effect})
+			InputSchema: json.RawMessage(input), OutputSchema: json.RawMessage(`{"type":"object"}`), Permissions: Permissions[a.name], Replay: replay, Effect: a.effect})
 	}
 	return m
 }
