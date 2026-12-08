@@ -1,10 +1,14 @@
-package games
+package holdem
 
-import "testing"
+import (
+	"testing"
 
-func value(t *testing.T, cards string) HandValue {
+	"github.com/paulmooreparks/dinah-games/cards"
+)
+
+func value(t *testing.T, s string) HandValue {
 	t.Helper()
-	cs, err := ParseCards(cards)
+	cs, err := cards.ParseCards(s)
 	if err != nil {
 		t.Fatal(err)
 	}

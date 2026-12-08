@@ -1,11 +1,11 @@
-// Package games is the engine of the Dinah Games extension. It holds a
-// game-neutral table and the rules modules the table plays. The design is
-// docs/design/games.md on Studio's games/plan branch. The table never reads
-// a card, a bid or a chip count. It asks a game's Rules to deal a Hand, asks
-// the Hand whom to wait for and what each of them may do, and asks it what
-// each viewer may see. The package uses no operating-system service: it
-// reaches models and storage only through the Players and Data ports.
-package games
+// Package engine is the game-neutral engine shared by the Dinah Games
+// extensions. The design is docs/design.md in this repository. The table
+// never reads a card, a bid or a chip count. It asks a game's Rules to deal
+// a Hand, asks the Hand whom to wait for and what each of them may do, and
+// asks it what each viewer may see. The package uses no operating-system
+// service, and it reaches models and storage only through the Players and
+// Data ports.
+package engine
 
 import (
 	"encoding/json"
@@ -48,7 +48,9 @@ type Rules interface {
 	// last hand's Result, or nil for a game's first hand; the table stores
 	// it and passes it back without reading it. A seat that has left is
 	// missing from seats, and the rules decide what becomes of its chips or
-	// score. The events returned are those of the deal itself.
+	// score. The events returned are those of the deal itself. Deal returns
+	// ErrGameOver or ErrNeedPlayers, wrapped or not, when the seats given
+	// cannot play a hand.
 	Deal(game json.RawMessage, seats []SeatID, seed Seed) (Hand, []Event, error)
 	// Prompt is the game's rules in words, for a model seat's system prompt.
 	Prompt() string
@@ -134,6 +136,16 @@ func (t Turn) Allows(m Move) error {
 
 // ErrNotYourTurn refuses a move for a seat the hand is not waiting for.
 var ErrNotYourTurn = errors.New("that seat is not to act")
+
+// ErrGameOver is returned by Rules.Deal when the game cannot go on with
+// the seats it is given, such as a Hold 'Em game with one player left. The
+// table then finishes the game.
+var ErrGameOver = errors.New("the game is over")
+
+// ErrNeedPlayers is returned by Rules.Deal when the game needs more
+// players before the next hand, such as a Bridge table a player has left.
+// The table then pauses until someone sits down.
+var ErrNeedPlayers = errors.New("the game needs more players")
 
 // Viewer is someone looking at the table.
 type Viewer struct {

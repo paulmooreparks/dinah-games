@@ -1,17 +1,45 @@
-package games
+package engine
 
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 )
+
+// Everything the table returns is a copy, so that no caller can change the
+// table's records without its lock or a save.
+
+func copyUsage(m map[string]float64) map[string]float64 {
+	if m == nil {
+		return nil
+	}
+	return maps.Clone(m)
+}
+
+func copyEntries(es []Entry) []Entry {
+	out := make([]Entry, len(es))
+	for i, e := range es {
+		e.Audience.Seats = slices.Clone(e.Audience.Seats)
+		e.Detail = slices.Clone(e.Detail)
+		out[i] = e
+	}
+	return out
+}
+
+// seatOut copies a seat and fills in its usage. The caller holds the lock.
+func (t *Table) seatOut(s *Seat) Seat {
+	c := *s
+	c.Usage = copyUsage(t.usage.Seats[s.ID])
+	return c
+}
 
 // Seat returns a copy of a seat, or the zero Seat when there is none.
 func (t *Table) Seat(id SeatID) Seat {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if s := t.seat(id); s != nil {
-		return *s
+	if s := t.s.seat(id); s != nil {
+		return t.seatOut(s)
 	}
 	return Seat{}
 }
@@ -20,44 +48,51 @@ func (t *Table) Seat(id SeatID) Seat {
 func (t *Table) Partnerships() [][]SeatID {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.rules.Partnerships(t.activeSeats())
+	return t.rules.Partnerships(t.s.activeSeats())
 }
 
 func (t *Table) Status() Status {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.status
+	return t.s.status
 }
 
 func (t *Table) Standings() []Standing {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return slices.Clone(t.standings)
+	return slices.Clone(t.s.standings)
 }
 
+// History returns a copy of every finished hand's record, with its usage.
 func (t *Table) History() []HandRecord {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return slices.Clone(t.history)
+	out := make([]HandRecord, 0, len(t.s.history))
+	for i := range t.s.history {
+		c, err := copyRecord(&t.s.history[i])
+		if err != nil {
+			panic(err) // a record holds only plain values
+		}
+		c.Usage = copyUsage(t.usage.Hands[c.Number])
+		out = append(out, *c)
+	}
+	return out
 }
 
 func (t *Table) Usage() TableUsage {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.usageLocked()
+	return t.usageOut()
 }
 
-func (t *Table) usageLocked() TableUsage {
-	u := TableUsage{Seats: map[SeatID]map[string]float64{}, Game: map[string]float64{}}
-	for _, s := range t.seats {
-		m := map[string]float64{}
-		for k, v := range s.Usage {
-			m[k] = v
+func (t *Table) usageOut() TableUsage {
+	u := TableUsage{Seats: map[SeatID]map[string]float64{}, Game: maps.Clone(t.usage.Game)}
+	for _, s := range t.s.seats {
+		m := copyUsage(t.usage.Seats[s.ID])
+		if m == nil {
+			m = map[string]float64{}
 		}
 		u.Seats[s.ID] = m
-	}
-	for k, v := range t.usage {
-		u.Game[k] = v
 	}
 	return u
 }
@@ -69,14 +104,14 @@ func visible(entries []Entry, v Viewer) []Entry {
 			out = append(out, e)
 		}
 	}
-	return out
+	return copyEntries(out)
 }
 
 // viewer gives a watcher the right to see every hand only while no person
 // is seated.
 func (t *Table) viewer(v Viewer) Viewer {
 	if v.Watcher {
-		for _, s := range t.seats {
+		for _, s := range t.s.seats {
 			if !s.Left && s.Kind == PersonSeat {
 				return Viewer{Seat: v.Seat}
 			}
@@ -107,24 +142,26 @@ type tableView struct {
 func (t *Table) View(v Viewer) json.RawMessage {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	s := t.s
 	v = t.viewer(v)
-	out := tableView{Game: t.rules.Name(), Status: t.status, Settings: t.settings, Standings: t.standings,
-		Usage: t.usageLocked(), Pausing: t.pauseAsked, Ending: t.endAsked, Partnerships: t.rules.Partnerships(t.activeSeats())}
-	for _, s := range t.seats {
-		out.Seats = append(out.Seats, *s)
+	out := tableView{Game: t.rules.Name(), Status: s.status, Settings: s.settings, Standings: s.standings,
+		Usage: t.usageOut(), Pausing: s.pauseAsked, Ending: s.endAsked, Partnerships: t.rules.Partnerships(s.activeSeats())}
+	for _, seat := range s.seats {
+		out.Seats = append(out.Seats, t.seatOut(seat))
 	}
-	lh := t.current
+	lh := s.current
 	if lh == nil {
-		lh = t.last
+		lh = s.last
 	}
 	if lh != nil {
 		out.HandNo = lh.record.Number
 		out.Hand = lh.hand.View(v)
 		out.Log = visible(lh.record.Entries, v)
 	}
-	if t.current != nil && v.Seat != NoSeat {
-		if turns := t.current.hand.Turns(); len(turns) > 0 && turns[0].Seat == v.Seat {
-			out.Turn = &turns[0]
+	if s.current != nil && v.Seat != NoSeat {
+		if turns := s.current.hand.Turns(); len(turns) > 0 && turns[0].Seat == v.Seat {
+			turn := copyTurn(turns[0])
+			out.Turn = &turn
 		}
 	}
 	raw, err := json.Marshal(out)
@@ -145,25 +182,29 @@ type ReplayStep struct {
 // at which a person sat sees it as a viewer with no seat.
 func (t *Table) Replay(number int, v Viewer) ([]ReplayStep, error) {
 	t.mu.Lock()
-	if number < 1 || number > len(t.history) {
+	if number < 1 || number > len(t.s.history) {
 		t.mu.Unlock()
 		return nil, fmt.Errorf("there is no hand %d", number)
 	}
-	rec := t.history[number-1]
+	rec, err := copyRecord(&t.s.history[number-1])
 	t.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	if v.Watcher && rec.PersonSeated {
 		v = Viewer{Seat: v.Seat}
 	}
 	var steps []ReplayStep
-	_, err := rebuild(t.rules, &rec, func(h Hand, entries int) {
+	_, err = Rebuild(t.rules, rec, func(h Hand, entries int) {
 		steps = append(steps, ReplayStep{Hand: h.View(v), Entries: visible(rec.Entries[:entries], v)})
 	})
 	return steps, err
 }
 
-// rebuild deals a recorded hand again and plays its moves, calling step
-// after the deal and after each move.
-func rebuild(rules Rules, rec *HandRecord, step func(h Hand, entries int)) (Hand, error) {
+// Rebuild deals a recorded hand again from its seed and plays its moves,
+// calling step, when it is not nil, after the deal and after each move
+// with the length of the log at that point.
+func Rebuild(rules Rules, rec *HandRecord, step func(h Hand, entries int)) (Hand, error) {
 	hand, _, err := rules.Deal(rec.GameBefore, rec.Seats, rec.Seed)
 	if err != nil {
 		return nil, err

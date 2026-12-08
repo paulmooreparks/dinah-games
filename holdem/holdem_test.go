@@ -1,31 +1,35 @@
-package games
+package holdem
 
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/paulmooreparks/dinah-games/cards"
+	"github.com/paulmooreparks/dinah-games/engine"
 )
 
 var (
-	fold  = Move{Kind: "fold"}
-	check = Move{Kind: "check"}
-	call  = Move{Kind: "call"}
+	fold  = engine.Move{Kind: "fold"}
+	check = engine.Move{Kind: "check"}
+	call  = engine.Move{Kind: "call"}
 )
 
 // raise makes a bet or raise to a total for the street, as the hand's
 // options call it at that moment.
-func raise(h *holdem, to int) Move {
+func raise(h *holdemHand, to int) engine.Move {
 	if h.currentBet == 0 {
-		return Move{Kind: "bet", Amount: to}
+		return engine.Move{Kind: "bet", Amount: to}
 	}
-	return Move{Kind: "raise", Amount: to}
+	return engine.Move{Kind: "raise", Amount: to}
 }
 
-func must(t *testing.T, h *holdem, m Move) {
+func must(t *testing.T, h *holdemHand, m engine.Move) {
 	t.Helper()
 	if err := h.act(m); err != nil {
 		t.Fatalf("%v refused: %v", m, err)
@@ -35,25 +39,25 @@ func must(t *testing.T, h *holdem, m Move) {
 func chips(pairs ...int) []seatChips {
 	out := []seatChips{}
 	for i := 0; i+1 < len(pairs); i += 2 {
-		out = append(out, seatChips{Seat: SeatID(pairs[i]), Chips: pairs[i+1]})
+		out = append(out, seatChips{Seat: engine.SeatID(pairs[i]), Chips: pairs[i+1]})
 	}
 	return out
 }
 
-func newHand(t *testing.T, seats []seatChips, button, sb, bb int, deck *Deck) *holdem {
+func newHand(t *testing.T, seats []seatChips, button, sb, bb int, deck *cards.Deck) *holdemHand {
 	t.Helper()
 	if deck == nil {
-		var s Seed
-		deck = NewDeck(s)
+		var s engine.Seed
+		deck = cards.NewDeck(s)
 	}
-	h, err := newHoldem(seats, SeatID(button), sb, bb, deck)
+	h, err := newHoldem(seats, engine.SeatID(button), sb, bb, deck, holdemGame{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return h
 }
 
-func toAct(t *testing.T, h *holdem) SeatID {
+func toAct(t *testing.T, h *holdemHand) engine.SeatID {
 	t.Helper()
 	s, ok := h.toActSeat()
 	if !ok {
@@ -65,27 +69,27 @@ func toAct(t *testing.T, h *holdem) SeatID {
 // stacked is a deck that deals the given hole cards and board. Hole cards
 // go one at a time from the seat after the button, and a card is burned
 // before the flop, the turn and the river.
-func stacked(t *testing.T, seats []int, button int, holes map[int]string, board string) *Deck {
+func stacked(t *testing.T, seats []int, button int, holes map[int]string, board string) *cards.Deck {
 	t.Helper()
 	order := slices.Clone(seats)
 	slices.Sort(order)
 	bi := slices.Index(order, button)
-	var dealt []Card
+	var dealt []cards.Card
 	for round := 0; round < 2; round++ {
 		for k := 1; k <= len(order); k++ {
-			cs, err := ParseCards(holes[order[(bi+k)%len(order)]])
+			cs, err := cards.ParseCards(holes[order[(bi+k)%len(order)]])
 			if err != nil {
 				t.Fatal(err)
 			}
 			dealt = append(dealt, cs[round])
 		}
 	}
-	b, err := ParseCards(board)
+	b, err := cards.ParseCards(board)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var spare []Card
-	for _, c := range standardDeck() {
+	var spare []cards.Card
+	for _, c := range cards.Standard() {
 		if !slices.Contains(dealt, c) && !slices.Contains(b, c) {
 			spare = append(spare, c)
 		}
@@ -93,7 +97,7 @@ func stacked(t *testing.T, seats []int, button int, holes map[int]string, board 
 	top := slices.Clone(dealt)
 	top = append(top, spare[0], b[0], b[1], b[2], spare[1], b[3], spare[2], b[4])
 	top = append(top, spare[3:]...)
-	return DeckOf(top)
+	return cards.DeckOf(top)
 }
 
 func TestHeadsUpTheButtonPostsTheSmallBlindAndActsFirstOnlyBeforeTheFlop(t *testing.T) {
@@ -132,9 +136,9 @@ func TestThreeHandedTheSeatAfterTheBigBlindActsFirst(t *testing.T) {
 }
 
 func TestTheOptionsAreTheOnlyLegalMoves(t *testing.T) {
-	rules := Holdem{SmallBlind: 10, BigBlind: 20, StartingStack: 1000}
-	var s Seed
-	hand, _, err := rules.Deal(nil, []SeatID{1, 3, 5}, s)
+	rules := Rules{SmallBlind: 10, BigBlind: 20, StartingStack: 1000}
+	var s engine.Seed
+	hand, _, err := rules.Deal(nil, []engine.SeatID{1, 3, 5}, s)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,14 +147,14 @@ func TestTheOptionsAreTheOnlyLegalMoves(t *testing.T) {
 		t.Fatalf("%d turns", len(turns))
 	}
 	turn := turns[0]
-	want := []Option{{Kind: "fold"}, {Kind: "call", Value: "20"}, {Kind: "raise", Min: 40, Max: 1000}}
+	want := []engine.Option{{Kind: "fold"}, {Kind: "call", Value: "20"}, {Kind: "raise", Min: 40, Max: 1000}}
 	if !slices.Equal(turn.Options, want) {
 		t.Fatalf("options %+v, want %+v", turn.Options, want)
 	}
 	if turn.Seat != turn.Hand {
 		t.Fatal("in Hold 'Em a seat plays its own hand")
 	}
-	for _, bad := range []Move{check, {Kind: "raise", Amount: 39}, {Kind: "raise", Amount: 1001}, {Kind: "bet", Amount: 60}, {Kind: "call", Value: "10"}} {
+	for _, bad := range []engine.Move{check, {Kind: "raise", Amount: 39}, {Kind: "raise", Amount: 1001}, {Kind: "bet", Amount: 60}, {Kind: "call", Value: "10"}} {
 		if err := turn.Allows(bad); err == nil {
 			t.Fatalf("%+v was allowed", bad)
 		}
@@ -158,13 +162,13 @@ func TestTheOptionsAreTheOnlyLegalMoves(t *testing.T) {
 			t.Fatalf("the hand applied %+v", bad)
 		}
 	}
-	if err := turn.Allows(Move{Kind: "raise", Amount: 40}); err != nil {
+	if err := turn.Allows(engine.Move{Kind: "raise", Amount: 40}); err != nil {
 		t.Fatal(err)
 	}
 	if got := hand.Fallback(turn); got != fold {
 		t.Fatalf("the fallback facing a bet is %+v", got)
 	}
-	other := Turn{Seat: turn.Seat + 1, Hand: turn.Seat + 1, Options: turn.Options}
+	other := engine.Turn{Seat: turn.Seat + 1, Hand: turn.Seat + 1, Options: turn.Options}
 	if _, err := hand.Apply(other, call); err == nil {
 		t.Fatal("a seat that is not to act moved")
 	}
@@ -286,25 +290,25 @@ func TestAllInBeforeTheFlopRunsTheBoardOut(t *testing.T) {
 }
 
 // playRandomly plays a hand to its end with moves drawn from its options,
-// calling more often than anything else, as the site's test does.
-func playRandomly(t *testing.T, hand Hand, rnd *rand.Rand, each func()) []Event {
+// calling more often than anything else, so that hands run to the river as well as end early.
+func playRandomly(t *testing.T, hand engine.Hand, rnd *rand.Rand, each func()) []engine.Event {
 	t.Helper()
-	var events []Event
+	var events []engine.Event
 	for guard := 0; guard < 500; guard++ {
 		turns := hand.Turns()
 		if len(turns) == 0 {
 			return events
 		}
 		turn := turns[0]
-		var choices []Move
+		var choices []engine.Move
 		for _, o := range turn.Options {
 			switch {
 			case o.Max > 0:
-				choices = append(choices, Move{Kind: o.Kind, Amount: o.Min + rnd.IntN(o.Max-o.Min+1)})
+				choices = append(choices, engine.Move{Kind: o.Kind, Amount: o.Min + rnd.IntN(o.Max-o.Min+1)})
 			case o.Kind == "call":
-				choices = append(choices, Move{Kind: o.Kind}, Move{Kind: o.Kind})
+				choices = append(choices, engine.Move{Kind: o.Kind}, engine.Move{Kind: o.Kind})
 			default:
-				choices = append(choices, Move{Kind: o.Kind})
+				choices = append(choices, engine.Move{Kind: o.Kind})
 			}
 		}
 		ev, err := hand.Apply(turn, choices[rnd.IntN(len(choices))])
@@ -320,8 +324,8 @@ func playRandomly(t *testing.T, hand Hand, rnd *rand.Rand, each func()) []Event 
 	return nil
 }
 
-func randomSeed(rnd *rand.Rand) Seed {
-	var s Seed
+func randomSeed(rnd *rand.Rand) engine.Seed {
+	var s engine.Seed
 	for i := range s {
 		s[i] = byte(rnd.IntN(256))
 	}
@@ -332,21 +336,21 @@ func TestRandomLegalPlayNeverMakesOrLosesAChip(t *testing.T) {
 	rnd := rand.New(rand.NewPCG(7, 7))
 	for game := 0; game < 2000; game++ {
 		n := 2 + rnd.IntN(5)
-		state := holdemGame{Stacks: map[SeatID]int{}}
-		seats := []SeatID{}
+		state := holdemGame{Stacks: map[engine.SeatID]int{}}
+		seats := []engine.SeatID{}
 		total := 0
 		for s := 1; s <= n; s++ {
 			c := (1 + rnd.IntN(39)) * 25
-			state.Stacks[SeatID(s)] = c
-			seats = append(seats, SeatID(s))
+			state.Stacks[engine.SeatID(s)] = c
+			seats = append(seats, engine.SeatID(s))
 			total += c
 		}
-		state.Button = SeatID(rnd.IntN(n))
+		state.Button = engine.SeatID(rnd.IntN(n))
 		raw, err := json.Marshal(state)
 		if err != nil {
 			t.Fatal(err)
 		}
-		rules := Holdem{SmallBlind: 10, BigBlind: 20, StartingStack: 1000}
+		rules := Rules{SmallBlind: 10, BigBlind: 20, StartingStack: 1000}
 		hand, _, err := rules.Deal(raw, seats, randomSeed(rnd))
 		if err != nil {
 			t.Fatal(err)
@@ -370,7 +374,7 @@ func TestRandomLegalPlayNeverMakesOrLosesAChip(t *testing.T) {
 		if sum != total {
 			t.Fatalf("game %d has %d chips, started with %d", game, sum, total)
 		}
-		h := hand.(*holdem)
+		h := hand.(*holdemHand)
 		potSum := 0
 		for _, r := range h.results {
 			potSum += r.Amount
@@ -387,25 +391,25 @@ func TestRandomLegalPlayNeverMakesOrLosesAChip(t *testing.T) {
 // showdown, and never when it folded.
 func TestNoSeatSeesAnotherSeatsCards(t *testing.T) {
 	rnd := rand.New(rand.NewPCG(11, 3))
-	rules := Holdem{SmallBlind: 10, BigBlind: 20, StartingStack: 1000}
+	rules := Rules{SmallBlind: 10, BigBlind: 20, StartingStack: 1000}
 	for game := 0; game < 200; game++ {
 		n := 2 + rnd.IntN(5)
-		var seats []SeatID
+		var seats []engine.SeatID
 		for s := 1; s <= n; s++ {
-			seats = append(seats, SeatID(s))
+			seats = append(seats, engine.SeatID(s))
 		}
 		hand, dealt, err := rules.Deal(nil, seats, randomSeed(rnd))
 		if err != nil {
 			t.Fatal(err)
 		}
-		h := hand.(*holdem)
-		holes := map[SeatID][]string{}
+		h := hand.(*holdemHand)
+		holes := map[engine.SeatID][]string{}
 		for _, p := range h.players {
 			for _, c := range p.hole {
 				holes[p.seat] = append(holes[p.seat], `"`+c.String()+`"`)
 			}
 		}
-		hidden := func(viewer, owner SeatID) bool {
+		hidden := func(viewer, owner engine.SeatID) bool {
 			if viewer == owner {
 				return false
 			}
@@ -414,7 +418,7 @@ func TestNoSeatSeesAnotherSeatsCards(t *testing.T) {
 		}
 		checkViews := func() {
 			for _, v := range seats {
-				view := string(hand.View(Viewer{Seat: v}))
+				view := string(hand.View(engine.Viewer{Seat: v}))
 				for owner, cards := range holes {
 					if !hidden(v, owner) {
 						continue
@@ -426,7 +430,7 @@ func TestNoSeatSeesAnotherSeatsCards(t *testing.T) {
 					}
 				}
 			}
-			watch := string(hand.View(Viewer{Watcher: true}))
+			watch := string(hand.View(engine.Viewer{Watcher: true}))
 			for _, cards := range holes {
 				for _, c := range cards {
 					if !strings.Contains(watch, c) {
@@ -439,7 +443,7 @@ func TestNoSeatSeesAnotherSeatsCards(t *testing.T) {
 		events := append(dealt, playRandomly(t, hand, rnd, checkViews)...)
 		for _, e := range events {
 			for _, v := range seats {
-				if !e.Audience.Sees(Viewer{Seat: v}) {
+				if !e.Audience.Sees(engine.Viewer{Seat: v}) {
 					continue
 				}
 				for owner, cards := range holes {
@@ -456,7 +460,7 @@ func TestNoSeatSeesAnotherSeatsCards(t *testing.T) {
 		}
 		res, _ := hand.Result()
 		for owner, cards := range holes {
-			if !hidden(NoSeat, owner) {
+			if !hidden(engine.NoSeat, owner) {
 				continue
 			}
 			for _, c := range cards {
@@ -472,8 +476,8 @@ func TestNoSeatSeesAnotherSeatsCards(t *testing.T) {
 // between hands as the table would, reloads it, and checks that the next
 // hand dealt from it with the same seed is the same hand.
 func TestTheGameStateSurvivesSavingBetweenHands(t *testing.T) {
-	rules := Holdem{SmallBlind: 10, BigBlind: 20, StartingStack: 1000}
-	seats := []SeatID{1, 2, 3, 4}
+	rules := Rules{SmallBlind: 10, BigBlind: 20, StartingStack: 1000}
+	seats := []engine.SeatID{1, 2, 3, 4}
 	rnd := rand.New(rand.NewPCG(5, 5))
 	first, _, err := rules.Deal(nil, seats, randomSeed(rnd))
 	if err != nil {
@@ -503,7 +507,7 @@ func TestTheGameStateSurvivesSavingBetweenHands(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	watcher := Viewer{Watcher: true}
+	watcher := engine.Viewer{Watcher: true}
 	if !bytes.Equal(a.View(watcher), b.View(watcher)) {
 		t.Fatalf("the reloaded state dealt a different hand:\n%s\n%s", a.View(watcher), b.View(watcher))
 	}
@@ -513,23 +517,23 @@ func TestTheGameStateSurvivesSavingBetweenHands(t *testing.T) {
 }
 
 func TestTheButtonMovesAndALeaverStaysInTheStandings(t *testing.T) {
-	rules := Holdem{SmallBlind: 10, BigBlind: 20, StartingStack: 1000}
-	var seed Seed
-	first, _, err := rules.Deal(nil, []SeatID{1, 2, 3}, seed)
+	rules := Rules{SmallBlind: 10, BigBlind: 20, StartingStack: 1000}
+	var seed engine.Seed
+	first, _, err := rules.Deal(nil, []engine.SeatID{1, 2, 3}, seed)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h1 := first.(*holdem)
+	h1 := first.(*holdemHand)
 	for !h1.over() {
 		must(t, h1, fold)
 	}
 	res1, _ := first.Result()
 	// Seat 3 leaves between hands, taking its chips.
-	second, _, err := rules.Deal(res1.Game, []SeatID{1, 2}, seed)
+	second, _, err := rules.Deal(res1.Game, []engine.SeatID{1, 2}, seed)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h2 := second.(*holdem)
+	h2 := second.(*holdemHand)
 	if h2.button == h1.button {
 		t.Fatal("the button did not move")
 	}
@@ -540,7 +544,7 @@ func TestTheButtonMovesAndALeaverStaysInTheStandings(t *testing.T) {
 		must(t, h2, fold)
 	}
 	res2, _ := second.Result()
-	var three *Standing
+	var three *engine.Standing
 	for i := range res2.Standings {
 		if res2.Standings[i].Seat == 3 {
 			three = &res2.Standings[i]
@@ -552,7 +556,83 @@ func TestTheButtonMovesAndALeaverStaysInTheStandings(t *testing.T) {
 	if three.Score != h1.player(3).stack || three.Dealt {
 		t.Fatalf("the seat that left stands as %+v", *three)
 	}
-	if !slices.Equal(res2.InPlay, []SeatID{1, 2}) {
+	if !slices.Equal(res2.InPlay, []engine.SeatID{1, 2}) {
 		t.Fatalf("in play %v", res2.InPlay)
+	}
+}
+
+// TestAHandOverOnTheBlindsCarriesItsResult is the case where every player
+// is all in from the blinds, so the hand is over as soon as it is dealt.
+// The state carried to the next hand must be the one the hand ended with.
+func TestAHandOverOnTheBlindsCarriesItsResult(t *testing.T) {
+	rules := Rules{SmallBlind: 10, BigBlind: 20, StartingStack: 5}
+	// Seat 3 left earlier with 400 chips, and four hands have been played.
+	before, _ := json.Marshal(holdemGame{Stacks: map[engine.SeatID]int{3: 400}, Hands: 4})
+	var seed engine.Seed
+	hand, _, err := rules.Deal(before, []engine.SeatID{1, 2}, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hand.Turns()) != 0 {
+		t.Fatal("players all in from the blinds were asked to act")
+	}
+	res, over := hand.Result()
+	if !over {
+		t.Fatal("the hand did not end")
+	}
+	var g holdemGame
+	if err := json.Unmarshal(res.Game, &g); err != nil {
+		t.Fatal(err)
+	}
+	h := hand.(*holdemHand)
+	if g.Hands != 5 || g.Button != h.button || g.Stacks[3] != 400 {
+		t.Fatalf("the carried state forgot the hand: %+v", g)
+	}
+	for _, p := range h.players {
+		if g.Stacks[p.seat] != p.stack {
+			t.Fatalf("seat %d ended with %d and carries %d", p.seat, p.stack, g.Stacks[p.seat])
+		}
+	}
+	if g.Stacks[1]+g.Stacks[2] != 10 {
+		t.Fatalf("stacks %v", g.Stacks)
+	}
+}
+
+// TestShortAllInsThatAddUpToAFullRaiseReopenTheBetting follows the Poker
+// TDA rule "Re-Opening the Bet": cumulative short all-ins that total a full
+// raise reopen the betting for a player who has already acted, and a single
+// short all-in does not (see TestAShortAllInDoesNotReopenTheBetting).
+func TestShortAllInsThatAddUpToAFullRaiseReopenTheBetting(t *testing.T) {
+	// Seat 4 is the button, so seats 1 and 2 post the blinds, seat 3 acts
+	// first before the flop, and seat 1 acts first after it.
+	h := newHand(t, chips(1, 1000, 2, 1000, 3, 170, 4, 220), 4, 10, 20, nil)
+	must(t, h, call)  // 3 calls 20
+	must(t, h, call)  // 4 calls 20
+	must(t, h, call)  // 1 completes
+	must(t, h, check) // 2 checks
+	if h.street != 1 {
+		t.Fatal("the flop should be dealt")
+	}
+	must(t, h, raise(h, 100)) // 1 bets 100
+	must(t, h, call)          // 2 calls 100
+	must(t, h, raise(h, 150)) // 3 all in for 150, 50 more, short
+	must(t, h, raise(h, 200)) // 4 all in for 200, 50 more, short
+	if toAct(t, h) != 1 {
+		t.Fatal("seat 1 should answer the all-ins")
+	}
+	l := h.legal()
+	if !l.canRaise || l.minTo != 300 {
+		t.Fatalf("two short all-ins adding to a full raise of 100 should let seat 1 raise to 300: %+v", l)
+	}
+}
+
+func TestAGameWithOnePlayerLeftIsOver(t *testing.T) {
+	rules := Rules{SmallBlind: 10, BigBlind: 20, StartingStack: 1000}
+	game, _ := json.Marshal(holdemGame{Stacks: map[engine.SeatID]int{1: 2000, 2: 0}})
+	var seed engine.Seed
+	for name, seats := range map[string][]engine.SeatID{"busted": {1, 2}, "left": {1}} {
+		if _, _, err := rules.Deal(game, seats, seed); !errors.Is(err, engine.ErrGameOver) {
+			t.Fatalf("%s: dealing to one player with chips gave %v", name, err)
+		}
 	}
 }

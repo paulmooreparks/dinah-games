@@ -1,4 +1,4 @@
-package games
+package cards
 
 import (
 	"crypto/sha256"
@@ -46,7 +46,8 @@ func ParseCards(s string) ([]Card, error) {
 	return out, nil
 }
 
-func cardStrings(cs []Card) []string {
+// Strings writes cards in their two-character form.
+func Strings(cs []Card) []string {
 	out := make([]string, len(cs))
 	for i, c := range cs {
 		out[i] = c.String()
@@ -54,8 +55,8 @@ func cardStrings(cs []Card) []string {
 	return out
 }
 
-// rankName is a rank in words, for describing hands.
-func rankName(rank int, plural bool) string {
+// RankName gives a rank in words, for describing hands.
+func RankName(rank int, plural bool) string {
 	names := map[int]string{14: "ace", 13: "king", 12: "queen", 11: "jack", 10: "ten", 9: "nine", 8: "eight", 7: "seven", 6: "six", 5: "five", 4: "four", 3: "three", 2: "two"}
 	n := names[rank]
 	if !plural {
@@ -67,9 +68,9 @@ func rankName(rank int, plural bool) string {
 	return n + "s"
 }
 
-// standardDeck is the 52 cards in a fixed order, spades first, each suit
+// Standard returns the 52 cards in a fixed order, spades first, each suit
 // from the two to the ace.
-func standardDeck() []Card {
+func Standard() []Card {
 	out := make([]Card, 0, 52)
 	for i := 0; i < len(cardSuits); i++ {
 		for r := 2; r <= 14; r++ {
@@ -87,8 +88,8 @@ type Deck struct{ cards []Card }
 // from SHA-256 of the seed and a counter, so the order depends only on
 // SHA-256 and on this code, and never on a library's random generator,
 // whose output a later Go release is free to change.
-func NewDeck(seed Seed) *Deck {
-	cards := standardDeck()
+func NewDeck(seed [32]byte) *Deck {
+	cards := Standard()
 	src := &seedStream{seed: seed}
 	for i := len(cards) - 1; i > 0; i-- {
 		j := src.below(uint64(i + 1))
@@ -122,7 +123,7 @@ func (d *Deck) Deal() (Card, error) {
 // seedStream gives 64-bit numbers from SHA-256 of the seed and a block
 // counter, four numbers to a block.
 type seedStream struct {
-	seed    Seed
+	seed    [32]byte
 	counter uint64
 	block   [sha256.Size]byte
 	used    int
@@ -130,9 +131,9 @@ type seedStream struct {
 
 func (s *seedStream) next() uint64 {
 	if s.counter == 0 || s.used == len(s.block) {
-		var in [len(Seed{}) + 8]byte
+		var in [32 + 8]byte
 		copy(in[:], s.seed[:])
-		binary.BigEndian.PutUint64(in[len(Seed{}):], s.counter)
+		binary.BigEndian.PutUint64(in[32:], s.counter)
 		s.block = sha256.Sum256(in[:])
 		s.counter++
 		s.used = 0

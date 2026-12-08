@@ -1,0 +1,867 @@
+package engine
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"sync"
+	"time"
+)
+
+// Players is the table's player port. It asks the model that plays a seat
+// for an answer. A Dinah Games extension implements it over the host's
+// model services; tests use a stand-in, and no test starts a provider. An
+// implementation reports usage even when it also returns an error.
+type Players interface {
+	Decide(ctx context.Context, seat Seat, d Decision) (Answer, error)
+}
+
+// Data is the table's data port. It keeps each table's saved state under
+// the table's key. A Dinah Games extension implements it over the host's
+// data service.
+type Data interface {
+	// Load returns the saved state, or ErrNoTable when there is none.
+	Load(ctx context.Context, key string) ([]byte, error)
+	// Save replaces the saved state. The table treats a change as made only
+	// when Save returns nil.
+	Save(ctx context.Context, key string, data []byte) error
+}
+
+// ErrNoTable is returned by Data.Load for a key with nothing saved.
+var ErrNoTable = errors.New("there is no such table")
+
+// ErrBusy refuses an action while another action on the table is asking a
+// model for its move.
+var ErrBusy = errors.New("the table is busy with another move")
+
+// Status is where a table's play stands.
+type Status string
+
+const (
+	Paused   Status = "paused"
+	Playing  Status = "playing"
+	Finished Status = "finished"
+)
+
+// SeatKind says who plays a seat.
+type SeatKind string
+
+const (
+	PersonSeat SeatKind = "person"
+	ModelSeat  SeatKind = "model"
+)
+
+// DefaultTurnLimit is a model seat's time for a move, the retry included,
+// when the table's settings give none.
+const DefaultTurnLimit = 120 * time.Second
+
+// Settings are a table's choices. The zero value of each is its default.
+type Settings struct {
+	// Pace is the pause the window leaves between moves, so that a watcher
+	// can follow play. The table only keeps it.
+	Pace time.Duration `json:"pace,omitempty"`
+	// TurnLimit is a model seat's time for a move, its retry included.
+	TurnLimit time.Duration `json:"turnLimit,omitempty"`
+	// UsageCap, when above zero, pauses the table at the end of the hand
+	// in which the table's usage in UsageCapUnit reaches it. There is no
+	// cap by default.
+	UsageCapUnit string  `json:"usageCapUnit,omitempty"`
+	UsageCap     float64 `json:"usageCap,omitempty"`
+}
+
+// SeatSpec describes a seat to add.
+type SeatSpec struct {
+	Kind     SeatKind
+	Name     string
+	Bio      string
+	Provider string // for a model seat; the table only keeps it
+	Model    string
+}
+
+// Seat is a seat at a table.
+type Seat struct {
+	ID       SeatID             `json:"id"`
+	Kind     SeatKind           `json:"kind"`
+	Name     string             `json:"name"`
+	Bio      string             `json:"bio,omitempty"`
+	Provider string             `json:"provider,omitempty"`
+	Model    string             `json:"model,omitempty"`
+	Joining  bool               `json:"joining,omitempty"` // sits down when the hand in progress ends
+	Leaving  bool               `json:"leaving,omitempty"` // leaves when the hand in progress ends
+	Left     bool               `json:"left,omitempty"`
+	Usage    map[string]float64 `json:"usage,omitempty"` // filled in when a seat is read
+	Moves    int                `json:"moves"`
+	Faults   int                `json:"faults"` // moves the table made for the seat
+}
+
+func (s *Seat) active() bool { return !s.Left && !s.Joining }
+
+// Decision is what a seat is asked.
+type Decision struct {
+	Hand  int             // the hand's number at the table
+	Turn  Turn            // the decision and its options
+	View  json.RawMessage // the hand as the deciding seat may see it
+	Log   []Entry         // the hand's log as the deciding seat may see it
+	Retry string          // the reason the last answer could not be played
+}
+
+// Answer is a seat's move, a line of talk beside it, and what the answer
+// cost in the provider's own units.
+type Answer struct {
+	Move  Move
+	Say   string
+	Usage map[string]float64
+}
+
+// Entry is one line of a hand's log.
+type Entry struct {
+	Hand int `json:"hand"`
+	Seq  int `json:"seq"`
+	Event
+}
+
+// RecordedMove is a move as the table played it.
+type RecordedMove struct {
+	Seat     SeatID `json:"seat"`
+	Hand     SeatID `json:"hand"`
+	Move     Move   `json:"move"`
+	Say      string `json:"say,omitempty"`
+	Fallback bool   `json:"fallback,omitempty"`
+	// Entries is the length of the hand's log after the move, so that a
+	// replay shows the log as it stood.
+	Entries int `json:"entries"`
+}
+
+// HandRecord is everything needed to replay a hand exactly.
+type HandRecord struct {
+	Number       int                `json:"number"`
+	Seed         Seed               `json:"seed"`
+	GameBefore   json.RawMessage    `json:"gameBefore,omitempty"`
+	Seats        []SeatID           `json:"seats"`
+	PersonSeated bool               `json:"personSeated,omitempty"`
+	DealEntries  int                `json:"dealEntries"`
+	Moves        []RecordedMove     `json:"moves"`
+	Entries      []Entry            `json:"entries"`
+	Summary      json.RawMessage    `json:"summary,omitempty"`
+	Usage        map[string]float64 `json:"usage,omitempty"` // filled in when a record is read
+}
+
+// TableUsage is what the model seats have used, per seat and in all.
+type TableUsage struct {
+	Seats map[SeatID]map[string]float64 `json:"seats"`
+	Game  map[string]float64            `json:"game"`
+}
+
+type liveHand struct {
+	hand   Hand
+	record *HandRecord
+}
+
+// state is everything about a table that a change can alter. A change is
+// made on a staged copy, which becomes the table's state only after it has
+// been saved.
+type state struct {
+	settings   Settings
+	seats      []*Seat
+	status     Status
+	pauseAsked bool
+	endAsked   bool
+	game       json.RawMessage
+	standings  []Standing
+	history    []HandRecord // a finished record is never changed
+	current    *liveHand
+	last       *liveHand // never changed once its hand is over
+}
+
+// usageBook is what the model seats have used. It is kept apart from the
+// staged state so that usage is counted when a provider reports it, even
+// when the move it came with is never played or its save fails. It is
+// saved with the table at every save. Usage reported after the backend
+// that asked has stopped is lost; Dinah's own usage readout still counts
+// every call.
+type usageBook struct {
+	Game  map[string]float64            `json:"game,omitempty"`
+	Seats map[SeatID]map[string]float64 `json:"seats,omitempty"`
+	Hands map[int]map[string]float64    `json:"hands,omitempty"`
+}
+
+func newUsageBook() usageBook {
+	return usageBook{Game: map[string]float64{}, Seats: map[SeatID]map[string]float64{}, Hands: map[int]map[string]float64{}}
+}
+
+func (b *usageBook) add(seat SeatID, hand int, u map[string]float64) {
+	if b.Seats[seat] == nil {
+		b.Seats[seat] = map[string]float64{}
+	}
+	if b.Hands[hand] == nil {
+		b.Hands[hand] = map[string]float64{}
+	}
+	for k, v := range u {
+		b.Game[k] += v
+		b.Seats[seat][k] += v
+		b.Hands[hand][k] += v
+	}
+}
+
+// Table runs a game. It knows nothing of the game's rules. It seats
+// players, deals hands through the rules, asks each turn's seat for a move
+// with a clock for model seats, keeps a log tagged by who may see each
+// line, and pauses or ends between hands.
+//
+// The table's window drives play. Every call that changes the table saves
+// it through the data port before the change takes effect, so a window
+// that closes, and with it cancels the action in progress, finds the table
+// where the last completed action left it, mid-hand if need be, when it
+// opens again. A Dinah Games backend keeps each open table in memory, so
+// that usage reported during a cancelled action is saved by the next one.
+type Table struct {
+	mu     sync.Mutex
+	key    string
+	data   Data
+	rules  Rules
+	seeds  io.Reader
+	s      *state
+	usage  usageBook
+	asking bool // a model is being asked for a move
+}
+
+type savedTable struct {
+	Settings   Settings        `json:"settings"`
+	Seats      []*Seat         `json:"seats"`
+	Status     Status          `json:"status"`
+	PauseAsked bool            `json:"pauseAsked,omitempty"`
+	EndAsked   bool            `json:"endAsked,omitempty"`
+	Game       json.RawMessage `json:"game,omitempty"`
+	Standings  []Standing      `json:"standings,omitempty"`
+	History    []HandRecord    `json:"history"`
+	Current    *HandRecord     `json:"current,omitempty"`
+	Usage      usageBook       `json:"usage"`
+}
+
+// NewTable opens a new paused table and saves it. seeds is the source of
+// each hand's seed; a backend passes crypto/rand.Reader.
+func NewTable(ctx context.Context, data Data, key string, rules Rules, settings Settings, seeds io.Reader) (*Table, error) {
+	t := &Table{key: key, data: data, rules: rules, seeds: seeds, usage: newUsageBook()}
+	s := &state{settings: settings, status: Paused}
+	if err := t.save(ctx, s); err != nil {
+		return nil, err
+	}
+	t.s = s
+	return t, nil
+}
+
+// OpenTable loads a saved table, replaying a hand that was in progress.
+func OpenTable(ctx context.Context, data Data, key string, rules Rules, seeds io.Reader) (*Table, error) {
+	raw, err := data.Load(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	var sv savedTable
+	if err := json.Unmarshal(raw, &sv); err != nil {
+		return nil, fmt.Errorf("reading the table: %w", err)
+	}
+	s := &state{settings: sv.Settings, seats: sv.Seats, status: sv.Status, pauseAsked: sv.PauseAsked, endAsked: sv.EndAsked,
+		game: sv.Game, standings: sv.Standings, history: sv.History}
+	if sv.Current != nil {
+		h, err := Rebuild(rules, sv.Current, nil)
+		if err != nil {
+			return nil, err
+		}
+		s.current = &liveHand{hand: h, record: sv.Current}
+	}
+	if n := len(s.history); n > 0 {
+		rec := s.history[n-1]
+		if h, err := Rebuild(rules, &rec, nil); err == nil {
+			s.last = &liveHand{hand: h, record: &rec}
+		}
+	}
+	book := newUsageBook()
+	for k, v := range sv.Usage.Game {
+		book.Game[k] = v
+	}
+	for seat, m := range sv.Usage.Seats {
+		book.Seats[seat] = m
+	}
+	for hand, m := range sv.Usage.Hands {
+		book.Hands[hand] = m
+	}
+	return &Table{key: key, data: data, rules: rules, seeds: seeds, s: s, usage: book}, nil
+}
+
+// save writes a state and the usage through the data port. The saved
+// state holds the seed of a hand in progress, so a backend keeps it where
+// only the table's owner can read it. The caller holds the lock.
+func (t *Table) save(ctx context.Context, s *state) error {
+	sv := savedTable{Settings: s.settings, Seats: s.seats, Status: s.status, PauseAsked: s.pauseAsked, EndAsked: s.endAsked,
+		Game: s.game, Standings: s.standings, History: s.history, Usage: t.usage}
+	if s.current != nil {
+		sv.Current = s.current.record
+	}
+	raw, err := json.Marshal(sv)
+	if err != nil {
+		return err
+	}
+	return t.data.Save(ctx, t.key, raw)
+}
+
+// stage copies the table's state for a change. Finished records and the
+// last hand are shared, since nothing changes them; everything a change
+// can alter is copied, and the hand in progress is rebuilt from a copy of
+// its record. The caller holds the lock.
+func (t *Table) stage() (*state, error) {
+	old := t.s
+	s := *old
+	s.seats = make([]*Seat, len(old.seats))
+	for i, seat := range old.seats {
+		c := *seat
+		s.seats[i] = &c
+	}
+	s.standings = slices.Clone(old.standings)
+	s.history = slices.Clip(old.history)
+	s.game = slices.Clone(old.game)
+	if old.current != nil {
+		rec, err := copyRecord(old.current.record)
+		if err != nil {
+			return nil, err
+		}
+		h, err := Rebuild(t.rules, rec, nil)
+		if err != nil {
+			return nil, err
+		}
+		s.current = &liveHand{hand: h, record: rec}
+	}
+	return &s, nil
+}
+
+func copyRecord(r *HandRecord) (*HandRecord, error) {
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return nil, err
+	}
+	var c HandRecord
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+// commit makes a change on a staged copy, saves it, and only then makes it
+// the table's state. A change whose save fails is dropped. The caller
+// holds the lock.
+func (t *Table) commit(ctx context.Context, fn func(s *state) error) error {
+	s, err := t.stage()
+	if err != nil {
+		return err
+	}
+	if err := fn(s); err != nil {
+		return err
+	}
+	if err := t.save(ctx, s); err != nil {
+		return err
+	}
+	t.s = s
+	return nil
+}
+
+func (t *Table) change(ctx context.Context, fn func(s *state) error) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.commit(ctx, fn)
+}
+
+// AddSeat seats a player, at once between hands or when the hand in
+// progress ends.
+func (t *Table) AddSeat(ctx context.Context, spec SeatSpec) (SeatID, error) {
+	var id SeatID
+	err := t.change(ctx, func(s *state) error {
+		if s.status == Finished {
+			return ErrGameOver
+		}
+		if spec.Kind != PersonSeat && spec.Kind != ModelSeat {
+			return errors.New("a seat is a person or a model")
+		}
+		_, most := t.rules.SeatRange()
+		n := 0
+		for _, seat := range s.seats {
+			if !seat.Left {
+				n++
+				if spec.Kind == PersonSeat && seat.Kind == PersonSeat {
+					return errors.New("a table has at most one person")
+				}
+			}
+		}
+		if n >= most {
+			return fmt.Errorf("the table is full at %d players", most)
+		}
+		seat := &Seat{ID: SeatID(len(s.seats) + 1), Kind: spec.Kind, Name: spec.Name, Bio: spec.Bio,
+			Provider: spec.Provider, Model: spec.Model, Joining: s.current != nil}
+		s.seats = append(s.seats, seat)
+		id = seat.ID
+		return nil
+	})
+	return id, err
+}
+
+// Play starts or resumes play. The window then calls Advance.
+func (t *Table) Play(ctx context.Context) error {
+	return t.change(ctx, func(s *state) error {
+		if s.status == Finished {
+			return ErrGameOver
+		}
+		least, _ := t.rules.SeatRange()
+		if n := len(s.activeSeats()); n < least && s.current == nil {
+			return fmt.Errorf("%w: it needs %d and has %d", ErrNeedPlayers, least, n)
+		}
+		s.status, s.pauseAsked = Playing, false
+		return nil
+	})
+}
+
+// Pause asks the table to pause when the hand in progress ends, or at once
+// between hands; a second call with on false takes it back.
+func (t *Table) Pause(ctx context.Context, on bool) error {
+	return t.change(ctx, func(s *state) error {
+		s.pauseAsked = on
+		if on && s.current == nil && s.status == Playing {
+			s.status, s.pauseAsked = Paused, false
+		}
+		return nil
+	})
+}
+
+// End asks the table to finish the game for good when the hand in
+// progress ends, or at once between hands; a second call with on false
+// takes it back.
+func (t *Table) End(ctx context.Context, on bool) error {
+	return t.change(ctx, func(s *state) error {
+		s.endAsked = on
+		if on && s.current == nil {
+			s.status = Finished
+		}
+		return nil
+	})
+}
+
+// Leave asks for a seat to leave when the hand in progress ends, or at
+// once when it is not in a hand; a second call with on false takes it back.
+func (t *Table) Leave(ctx context.Context, seat SeatID, on bool) error {
+	return t.change(ctx, func(s *state) error {
+		st := s.seat(seat)
+		if st == nil || st.Left {
+			return fmt.Errorf("there is no seat %d at the table", seat)
+		}
+		inHand := s.current != nil && slices.Contains(s.current.record.Seats, seat)
+		if on && !inHand {
+			st.Left, st.Joining, st.Leaving = true, false, false
+			return nil
+		}
+		st.Leaving = on
+		return nil
+	})
+}
+
+// StepKind says what one Advance did.
+type StepKind string
+
+const (
+	StepDealt    StepKind = "dealt"     // a hand was dealt
+	StepMoved    StepKind = "moved"     // a model seat moved, or the table moved for it
+	StepWaiting  StepKind = "waiting"   // the table waits for the person
+	StepHandOver StepKind = "hand-over" // a hand ended
+	StepStopped  StepKind = "stopped"   // the table is paused or finished
+)
+
+// Step is what one Advance did.
+type Step struct {
+	Kind   StepKind `json:"kind"`
+	Hand   int      `json:"hand,omitempty"`
+	Seat   SeatID   `json:"seat,omitempty"`
+	Status Status   `json:"status"`
+}
+
+// Advance makes one step of play: it deals a hand, makes one model seat's
+// move, or ends a hand, and saves the table. It makes no move for a person
+// and reports that the table is waiting. When ctx ends while a model is
+// being asked, nothing is played or saved and ctx's error is returned, so
+// the table stays where the last step left it; the usage the model reports
+// is still counted.
+func (t *Table) Advance(ctx context.Context, players Players) (Step, error) {
+	t.mu.Lock()
+	if t.asking {
+		t.mu.Unlock()
+		return Step{}, ErrBusy
+	}
+	cur := t.s.current
+	if cur == nil {
+		defer t.mu.Unlock()
+		return t.betweenHands(ctx)
+	}
+	turns := cur.hand.Turns()
+	if len(turns) == 0 {
+		defer t.mu.Unlock()
+		n := cur.record.Number
+		err := t.commit(ctx, func(s *state) error { s.endHand(); return nil })
+		return Step{Kind: StepHandOver, Hand: n, Status: t.s.status}, err
+	}
+	// The turns are taken one at a time, in the order the rules give.
+	turn := turns[0]
+	handNo := cur.record.Number
+	seat := t.s.seat(turn.Seat)
+	if seat != nil && seat.Kind == PersonSeat {
+		defer t.mu.Unlock()
+		return Step{Kind: StepWaiting, Hand: handNo, Seat: turn.Seat, Status: t.s.status}, nil
+	}
+	if players == nil {
+		t.mu.Unlock()
+		return Step{}, errors.New("a model seat is to move and no player port was given")
+	}
+	var seatCopy Seat
+	if seat != nil {
+		seatCopy = *seat
+	}
+	dec := Decision{Hand: handNo, Turn: copyTurn(turn), View: cur.hand.View(Viewer{Seat: turn.Seat}),
+		Log: visible(cur.record.Entries, Viewer{Seat: turn.Seat})}
+	limit := t.s.settings.TurnLimit
+	t.asking = true
+	t.mu.Unlock()
+
+	onUsage := func(u map[string]float64) {
+		if len(u) == 0 {
+			return
+		}
+		t.mu.Lock()
+		t.usage.add(turn.Seat, handNo, u)
+		t.mu.Unlock()
+	}
+	out := askModel(ctx, players, seatCopy, seat != nil, dec, limit, onUsage)
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.asking = false
+	if out.err != nil {
+		return Step{}, out.err
+	}
+	if t.s.current == nil || t.s.current.record.Number != handNo {
+		return Step{}, errors.New("the hand ended while a model was asked")
+	}
+	err := t.commit(ctx, func(s *state) error { return s.play(turn, out) })
+	return Step{Kind: StepMoved, Hand: handNo, Seat: turn.Seat, Status: t.s.status}, err
+}
+
+// betweenHands deals the next hand, or stops when play should stop. The
+// caller holds the lock.
+func (t *Table) betweenHands(ctx context.Context) (Step, error) {
+	if t.s.status != Playing {
+		return Step{Kind: StepStopped, Status: t.s.status}, nil
+	}
+	kind := StepDealt
+	err := t.commit(ctx, func(s *state) error {
+		if s.stopBetweenHands(t.capReached()) {
+			kind = StepStopped
+			return nil
+		}
+		err := s.startHand(t.rules, t.seeds)
+		switch {
+		case errors.Is(err, ErrGameOver):
+			s.status, kind = Finished, StepStopped
+			return nil
+		case errors.Is(err, ErrNeedPlayers):
+			s.status, kind = Paused, StepStopped
+			return nil
+		}
+		return err
+	})
+	if err != nil {
+		return Step{}, err
+	}
+	st := Step{Kind: kind, Status: t.s.status}
+	if kind == StepDealt {
+		st.Hand = t.s.current.record.Number
+	}
+	return st, nil
+}
+
+// Move plays the person's move and saves the table. A move the turn does
+// not allow is refused with the reason and changes nothing.
+func (t *Table) Move(ctx context.Context, seat SeatID, m Move, say string) error {
+	return t.change(ctx, func(s *state) error {
+		if s.current == nil {
+			return ErrNotYourTurn
+		}
+		st := s.seat(seat)
+		if st == nil || st.Kind != PersonSeat {
+			return ErrNotYourTurn
+		}
+		turns := s.current.hand.Turns()
+		if len(turns) == 0 || turns[0].Seat != seat {
+			return ErrNotYourTurn
+		}
+		if err := turns[0].Allows(m); err != nil {
+			return err
+		}
+		return s.apply(turns[0], Answer{Move: m, Say: say}, "", "")
+	})
+}
+
+// Turn returns the turn the table is waiting on a seat for, if any.
+func (t *Table) Turn(seat SeatID) (Turn, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.s.current == nil {
+		return Turn{}, false
+	}
+	turns := t.s.current.hand.Turns()
+	if len(turns) == 0 || turns[0].Seat != seat {
+		return Turn{}, false
+	}
+	return copyTurn(turns[0]), true
+}
+
+func copyTurn(t Turn) Turn {
+	t.Options = slices.Clone(t.Options)
+	return t
+}
+
+// The public reasons the table gives when it moves for a model seat. They
+// are the engine's own words, so nothing a provider or a model wrote
+// reaches the other seats through them.
+const (
+	reasonLate     = "did not answer in time"
+	reasonIllegal  = "answered with a move that is not allowed"
+	reasonFailed   = "could not be asked for a move"
+	reasonNoPlayer = "has no player"
+)
+
+// maxDetail bounds the private detail kept about a failed answer.
+const maxDetail = 1000
+
+// askOutcome is the result of asking a model seat. When fallback is set,
+// the rules' fallback is played, public is the reason everyone sees, and
+// detail is what only the seat itself may see.
+type askOutcome struct {
+	answer   Answer
+	fallback bool
+	public   string
+	detail   string
+	err      error
+}
+
+// askModel asks a model seat for its move within the turn limit, with one
+// retry carrying the reason an answer could not be played. After that, or
+// when the answer is late or the port fails, the table moves for the seat.
+// Usage goes to onUsage whenever the port returns, even after the move is
+// no longer wanted. An error is returned only when ctx ends.
+func askModel(ctx context.Context, players Players, seat Seat, exists bool, dec Decision, limit time.Duration, onUsage func(map[string]float64)) askOutcome {
+	if !exists {
+		return askOutcome{fallback: true, public: reasonNoPlayer, detail: "the seat does not exist"}
+	}
+	if limit <= 0 {
+		limit = DefaultTurnLimit
+	}
+	tctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	for try := 0; try < 2; try++ {
+		a, err := decideWithin(tctx, players, seat, dec, onUsage)
+		if ctx.Err() != nil {
+			return askOutcome{err: ctx.Err()}
+		}
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return askOutcome{fallback: true, public: reasonLate, detail: "no answer within " + limit.String()}
+			}
+			return askOutcome{fallback: true, public: reasonFailed, detail: bounded(err.Error())}
+		}
+		reason := dec.Turn.Allows(a.Move)
+		if reason == nil {
+			return askOutcome{answer: a}
+		}
+		dec.Retry = bounded(fmt.Sprintf("%s: %v", describeMove(a.Move), reason))
+	}
+	return askOutcome{fallback: true, public: reasonIllegal, detail: dec.Retry}
+}
+
+func bounded(s string) string {
+	if len(s) <= maxDetail {
+		return s
+	}
+	return s[:maxDetail]
+}
+
+// decideWithin asks the player port and stops waiting when ctx ends,
+// whether or not the port honours ctx, so a stuck provider cannot hold the
+// table. The port's usage goes to onUsage whenever the port returns.
+func decideWithin(ctx context.Context, players Players, seat Seat, dec Decision, onUsage func(map[string]float64)) (Answer, error) {
+	type result struct {
+		a   Answer
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		a, err := players.Decide(ctx, seat, dec)
+		onUsage(a.Usage)
+		ch <- result{a, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.a, r.err
+	case <-ctx.Done():
+		return Answer{}, ctx.Err()
+	}
+}
+
+func describeMove(m Move) string {
+	s := m.Kind
+	if m.Value != "" {
+		s += " " + m.Value
+	}
+	if m.Amount != 0 {
+		s += fmt.Sprintf(" %d", m.Amount)
+	}
+	return s
+}
+
+func (t *Table) capReached() bool {
+	st := t.s.settings
+	return st.UsageCap > 0 && t.usage.Game[st.UsageCapUnit] >= st.UsageCap
+}
+
+func (s *state) seat(id SeatID) *Seat {
+	if id < 1 || int(id) > len(s.seats) {
+		return nil
+	}
+	return s.seats[id-1]
+}
+
+func (s *state) activeSeats() []SeatID {
+	var out []SeatID
+	for _, seat := range s.seats {
+		if seat.active() {
+			out = append(out, seat.ID)
+		}
+	}
+	return out
+}
+
+// stopBetweenHands decides, with no hand in progress, whether play stops
+// for an end, a pause or the usage cap. Whether the seats left can play is
+// the rules' decision, made when the next hand is dealt.
+func (s *state) stopBetweenHands(capReached bool) bool {
+	switch {
+	case s.endAsked:
+		s.status = Finished
+	case s.pauseAsked, capReached:
+		s.status = Paused
+	default:
+		return false
+	}
+	s.pauseAsked = false
+	return true
+}
+
+func (s *state) startHand(rules Rules, seeds io.Reader) error {
+	for _, seat := range s.seats {
+		seat.Joining = false
+	}
+	seed, err := NewSeed(seeds)
+	if err != nil {
+		return err
+	}
+	rec := &HandRecord{Number: len(s.history) + 1, Seed: seed, GameBefore: s.game, Seats: s.activeSeats()}
+	for _, id := range rec.Seats {
+		if s.seat(id).Kind == PersonSeat {
+			rec.PersonSeated = true
+		}
+	}
+	hand, events, err := rules.Deal(s.game, rec.Seats, seed)
+	if err != nil {
+		return err
+	}
+	addEntries(rec, events...)
+	rec.DealEntries = len(rec.Entries)
+	s.current = &liveHand{hand: hand, record: rec}
+	return nil
+}
+
+func addEntries(rec *HandRecord, events ...Event) {
+	for _, e := range events {
+		rec.Entries = append(rec.Entries, Entry{Hand: rec.Number, Seq: len(rec.Entries) + 1, Event: e})
+	}
+}
+
+func (s *state) endHand() {
+	cur := s.current
+	res, _ := cur.hand.Result()
+	rec := cur.record
+	rec.Summary = res.Summary
+	// The seed is shown once the hand is over, so anyone can check the deal.
+	detail, _ := json.Marshal(map[string]string{"seed": hex.EncodeToString(rec.Seed[:])})
+	addEntries(rec, Event{Kind: "seed", Audience: Everyone, Detail: detail})
+	s.game = res.Game
+	s.standings = res.Standings
+	s.history = append(s.history, *rec)
+	s.last, s.current = cur, nil
+	for _, seat := range s.seats {
+		if seat.Leaving {
+			seat.Left, seat.Leaving = true, false
+		}
+	}
+	if res.Over || s.endAsked {
+		s.status = Finished
+	}
+}
+
+// play applies a model seat's answer to the hand in progress, or the
+// rules' fallback when asking failed or the hand refuses the answer. A
+// fallback the hand also refuses could only come from a fault in the
+// rules; the error is returned and nothing is played.
+func (s *state) play(turn Turn, out askOutcome) error {
+	fb := s.current.hand.Fallback(turn)
+	if out.fallback {
+		return s.apply(turn, Answer{Move: fb}, out.public, out.detail)
+	}
+	if err := s.apply(turn, out.answer, "", ""); err != nil {
+		return s.apply(turn, Answer{Move: fb}, reasonIllegal, bounded(err.Error()))
+	}
+	return nil
+}
+
+// apply plays a move and adds its talk, any fallback notes and its events
+// to the log. When public is set the move is the table's, made for the
+// seat: everyone is told so in the engine's words, and detail goes to the
+// seat alone. A move the hand refuses changes nothing.
+func (s *state) apply(turn Turn, a Answer, public, detail string) error {
+	cur := s.current
+	events, err := cur.hand.Apply(turn, a.Move)
+	if err != nil {
+		return err
+	}
+	rec := cur.record
+	seat := s.seat(turn.Seat)
+	fallback := public != ""
+	if fallback {
+		a.Say = ""
+		pub, _ := json.Marshal(map[string]string{"move": describeMove(a.Move), "reason": public})
+		addEntries(rec, Event{Kind: "fallback", Seat: turn.Seat, Audience: Everyone, Detail: pub})
+		if detail != "" {
+			priv, _ := json.Marshal(map[string]string{"detail": detail})
+			addEntries(rec, Event{Kind: "fallback-detail", Seat: turn.Seat, Audience: OnlySeats(turn.Seat), Detail: priv})
+		}
+		if seat != nil {
+			seat.Faults++
+		}
+	}
+	if a.Say != "" {
+		said, _ := json.Marshal(map[string]string{"text": a.Say})
+		addEntries(rec, Event{Kind: "say", Seat: turn.Seat, Audience: Everyone, Detail: said})
+	}
+	addEntries(rec, events...)
+	if seat != nil {
+		seat.Moves++
+	}
+	rec.Moves = append(rec.Moves, RecordedMove{Seat: turn.Seat, Hand: turn.Hand, Move: a.Move, Say: a.Say, Fallback: fallback, Entries: len(rec.Entries)})
+	return nil
+}

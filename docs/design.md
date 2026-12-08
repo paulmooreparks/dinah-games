@@ -1,0 +1,89 @@
+# Dinah Games design
+
+Dinah Games are card games played at a table by AI players, each made from a provider and model configured in Dinah, with room for one person to take a seat. Each AI player chooses its own name and describes itself to the table, and the players talk to one another during play. No-Limit Texas Hold 'Em comes first, Spades and Bridge follow, and the engine does not assume that every later game is a card game.
+
+Each game is a Dinah extension of its own, and a publisher may bundle several into a pack. The games appear in Dinah's launcher under a Games category. A table opens in a window of its own, which adds a Table menu with Pause, End Game and Add a Player.
+
+## Decisions
+
+### G1. The table is game-neutral
+
+The table owns the seats, joining and leaving between hands, the turn loop, each model seat's clock, pausing and ending, the talk channel, the log, saving, replay and the usage of each seat. A rules module owns everything about one game. The table never reads a card, a bid or a chip count. It asks the rules whom to wait for, what each of them may do and what each viewer may see.
+
+### G2. Legal moves are a set of options, and an option may have a range
+
+An illegal move is absent from the options, not refused after the fact. A list of fixed moves cannot express a no-limit raise, whose amount is any whole number from the minimum raise to the player's whole stack, so an option may carry a range. In Hold 'Em a turn might offer `fold`, `call 40` and `raise 80..1500`. In Spades a bid is a number from 0 to 13 or nil, and in trick play the options are the cards that follow suit. Every answer is checked against the options, and a person's buttons are drawn from them, so a person cannot make an illegal move either.
+
+### G3. The seat that decides and the hand it plays from are separate
+
+Bridge needs this, because the declarer plays the dummy's cards and the dummy's hand is shown to everyone after the opening lead. A turn says which seat decides and which hand it plays from. The rules declare partnerships as fixed groups of seats, and they own scoring and the end of the game. The tests include a small trick-taking game with bidding, partnerships and a dummy, which runs at the table without any change to it.
+
+### G4. The deal is seeded, and the seed stays secret until the hand ends
+
+Each hand is shuffled from a 32-byte seed drawn from a cryptographic source. The shuffle is a Fisher-Yates shuffle whose numbers come from SHA-256 of the seed and a counter, so a seed deals the same cards on every Go release, and a test pins the order one seed gives. The record of a hand keeps the seed and every move, so the hand replays exactly. Because the seed reveals the whole deck, no viewer sees it until the hand is over. Every line of the log says who may see it: everyone, one seat, or a partnership. Replay filters the log by viewer, so a replay never shows a seat what it could not see at the time.
+
+### G5. A model's move is a checked JSON answer
+
+A model seat answers with one JSON object holding its move and, if it likes, a line of talk. No tool is exposed to the model. An answer that cannot be played is sent back once with the reason. After a second failure, or no answer within the seat's time limit, the table makes the rules' fallback move for the seat (in Hold 'Em, a check if it can and a fold if it cannot).
+
+When the table moves for a seat, everyone is told so in the engine's own words, such as "did not answer in time". The provider's error and the model's own text go only to that seat's private log. A model's talk is the only channel through which its words reach the other seats.
+
+### G6. Talk is a channel of its own
+
+A line of talk travels beside a move and never changes it. The table shows it at the seat, gives it to the other model seats in their next requests, and keeps it in the log. Talk may be false, and the rules prompt says so.
+
+### G7. Every model seat shows what it has used
+
+Each model call reports the provider's own cost figure. The table shows it per seat, per hand and for the whole game, because play spends the person's real provider usage. Usage is counted when a provider reports it, even when the move it came with is never played. An optional usage cap, off by default, pauses the table at the end of the hand in which the cap is reached.
+
+## The engine's interface
+
+A game implements `Rules` and `Hand` in package `engine`. The table calls them and nothing else about the game.
+
+```go
+type Rules interface {
+    Name() string
+    SeatRange() (min, max int)
+    Partnerships(seats []SeatID) [][]SeatID // nil when every seat plays alone
+    // Deal starts a hand. game is the state the rules carried from the last
+    // hand, or nil for the first. It returns ErrGameOver or ErrNeedPlayers
+    // when the seats given cannot play a hand.
+    Deal(game json.RawMessage, seats []SeatID, seed Seed) (Hand, []Event, error)
+    Prompt() string // the game's rules in words, for a model seat
+}
+
+type Hand interface {
+    Turns() []Turn                 // whom the table waits for; empty when the hand is over
+    Apply(t Turn, m Move) ([]Event, error)
+    View(v Viewer) json.RawMessage // what that viewer may see, and nothing more
+    Fallback(t Turn) Move          // the move made for a seat out of time or answers
+    Result() (Result, bool)
+}
+```
+
+The rules carry their own state from one hand to the next, such as the chips and the button in Hold 'Em, as an opaque JSON value. The table saves that value with the table and passes it back without reading it. A seat that leaves between hands is missing from the next deal, and the rules decide what becomes of its chips or score. The standings in each result still list every seat the game has had. When too few players remain, the rules decide what follows. Hold 'Em reports that the game is over, and a four-seat game such as Bridge reports that it needs a player, so the table pauses until someone sits down.
+
+## The table
+
+A Dinah extension's backend runs only while one of its actions runs, and a callback to Dinah is valid only during that action. So the table never plays on its own, and the table's window drives it.
+
+- **Advance** makes one step of play. It deals a hand, makes one model seat's move, or ends a hand. It reports that the table is waiting when the next move is the person's.
+- **Move** makes the person's move.
+- **Pause**, **End**, **Leave** and **Add a Player** take effect when the hand in progress ends, or at once between hands.
+
+Every change is made on a staged copy of the table and saved through the data port, and only then does it take effect. Closing the window cancels the action in progress, and the table stays where the last completed action left it. When the window opens again, the table resumes mid-hand by dealing the saved seed again and replaying the saved moves.
+
+The table reaches the outside world through two small interfaces, which a game's backend implements over Dinah's host services (Table 1). The tests use stand-ins for both, in package `enginetest`, and no test starts a provider.
+
+**Table 1** *The Table's Ports*
+
+| Port | Method | What the backend calls |
+|---|---|---|
+| Players | `Decide(ctx, seat, decision)` returns a move, a line of talk and the usage | Dinah's model services |
+| Data | `Load(ctx, key)` and `Save(ctx, key, data)` | Dinah's data service |
+
+*Note.* A backend keeps each open table in memory, so that usage reported during a cancelled action is saved by the next one. Usage reported after the backend has stopped is lost from the table's record, though Dinah's own usage readout still counts the call.
+
+## Hold 'Em's rules
+
+Heads up, the button posts the small blind and acts first before the flop and last after it. With three or more players, the two seats after the button post the blinds, and the seat after the big blind acts first before the flop. A raise must be at least the size of the last full raise, and the big blind counts as the first. An all-in for less than a full raise does not reopen the betting for a player who has already acted, unless the all-ins since that player last acted add up to a full raise, as the Poker TDA rule "Re-Opening the Bet" has it. Pots are split by what each player put in, and an odd chip goes to the first winner after the button.

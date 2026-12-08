@@ -1,8 +1,10 @@
-package games
+package holdem
 
 import (
 	"slices"
 	"sort"
+
+	"github.com/paulmooreparks/dinah-games/cards"
 )
 
 // HandValue is a five-card poker hand's value: its category, from 0 for a
@@ -39,42 +41,42 @@ func (v HandValue) Describe() string {
 		if r[0] == 14 {
 			return "a royal flush"
 		}
-		return "a straight flush, " + rankName(r[0], false) + " high"
+		return "a straight flush, " + cards.RankName(r[0], false) + " high"
 	case 7:
-		return "four " + rankName(r[0], true)
+		return "four " + cards.RankName(r[0], true)
 	case 6:
-		return "a full house, " + rankName(r[0], true) + " full of " + rankName(r[1], true)
+		return "a full house, " + cards.RankName(r[0], true) + " full of " + cards.RankName(r[1], true)
 	case 5:
-		return "a flush, " + rankName(r[0], false) + " high"
+		return "a flush, " + cards.RankName(r[0], false) + " high"
 	case 4:
-		return "a straight, " + rankName(r[0], false) + " high"
+		return "a straight, " + cards.RankName(r[0], false) + " high"
 	case 3:
-		return "three " + rankName(r[0], true)
+		return "three " + cards.RankName(r[0], true)
 	case 2:
-		return "two pair, " + rankName(r[0], true) + " and " + rankName(r[1], true)
+		return "two pair, " + cards.RankName(r[0], true) + " and " + cards.RankName(r[1], true)
 	case 1:
-		return "a pair of " + rankName(r[0], true)
+		return "a pair of " + cards.RankName(r[0], true)
 	default:
-		return rankName(r[0], false) + " high"
+		return cards.RankName(r[0], false) + " high"
 	}
 }
 
 // BestHand returns the best five-card hand among five to seven cards. It
 // panics with fewer than five, which only a fault in a caller could pass.
-func BestHand(cards []Card) HandValue {
-	n := len(cards)
+func BestHand(cs []cards.Card) HandValue {
+	n := len(cs)
 	if n < 5 {
 		panic("games: a poker hand needs five cards")
 	}
 	var best HandValue
 	found := false
-	pick := make([]Card, 5)
+	pick := make([]cards.Card, 5)
 	for a := 0; a < n; a++ {
 		for b := a + 1; b < n; b++ {
 			for c := b + 1; c < n; c++ {
 				for d := c + 1; d < n; d++ {
 					for e := d + 1; e < n; e++ {
-						pick[0], pick[1], pick[2], pick[3], pick[4] = cards[a], cards[b], cards[c], cards[d], cards[e]
+						pick[0], pick[1], pick[2], pick[3], pick[4] = cs[a], cs[b], cs[c], cs[d], cs[e]
 						v := fiveCardValue(pick)
 						if !found || v.Compare(best) > 0 {
 							best, found = v, true
@@ -87,7 +89,7 @@ func BestHand(cards []Card) HandValue {
 	return best
 }
 
-func fiveCardValue(five []Card) HandValue {
+func fiveCardValue(five []cards.Card) HandValue {
 	ranks := make([]int, 5)
 	flush := true
 	for i, c := range five {

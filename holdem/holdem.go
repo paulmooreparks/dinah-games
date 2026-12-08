@@ -1,4 +1,4 @@
-package games
+package holdem
 
 import (
 	"encoding/json"
@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+
+	"github.com/paulmooreparks/dinah-games/cards"
+	"github.com/paulmooreparks/dinah-games/engine"
 )
 
-// Holdem is No-Limit Texas Hold 'Em for two to six seats.
-type Holdem struct {
+// Rules is No-Limit Texas Hold 'Em for two to six seats.
+type Rules struct {
 	SmallBlind    int
 	BigBlind      int
 	StartingStack int // the chips a seat sits down with
@@ -18,32 +21,32 @@ type Holdem struct {
 // holdemGame is the state Hold 'Em carries from one hand to the next:
 // every seat's chips, those who have left included, and the button.
 type holdemGame struct {
-	Stacks map[SeatID]int `json:"stacks"`
-	Button SeatID         `json:"button"`
-	Hands  int            `json:"hands"`
+	Stacks map[engine.SeatID]int `json:"stacks"`
+	Button engine.SeatID         `json:"button"`
+	Hands  int                   `json:"hands"`
 }
 
-func (Holdem) Name() string                     { return "No-Limit Texas Hold 'Em" }
-func (Holdem) SeatRange() (int, int)            { return 2, 6 }
-func (Holdem) Partnerships([]SeatID) [][]SeatID { return nil }
+func (Rules) Name() string                                   { return "No-Limit Texas Hold 'Em" }
+func (Rules) SeatRange() (int, int)                          { return 2, 6 }
+func (Rules) Partnerships([]engine.SeatID) [][]engine.SeatID { return nil }
 
-func (Holdem) Prompt() string {
-	return "The game is No-Limit Texas Hold 'Em. Each player is dealt two cards face down, and five shared cards are dealt face up: three on the flop, one on the turn and one on the river, with a round of betting before the flop and after each. Before the flop the two seats after the button post the small and big blinds; heads up, the button posts the small blind. A bet or raise is given as the total you put in on this round, and a raise must be at least as large as the last full bet or raise, up to all your chips. An all-in for less than a full raise does not let players who have already acted raise again. The best five-card hand from your two cards and the five shared cards wins the pot, and a player all in can win only as much from each opponent as they put in themselves. Talk at the table is part of the game and may be false."
+func (Rules) Prompt() string {
+	return "The game is No-Limit Texas Hold 'Em. Each player is dealt two cards face down, and five shared cards are dealt face up: three on the flop, one on the turn and one on the river, with a round of betting before the flop and after each. Before the flop the two seats after the button post the small and big blinds; heads up, the button posts the small blind. A bet or raise is given as the total you put in on this round, and a raise must be at least as large as the last full bet or raise, up to all your chips. An all-in for less than a full raise does not let players who have already acted raise again, unless the all-ins since they last acted add up to a full raise. The best five-card hand from your two cards and the five shared cards wins the pot, and a player all in can win only as much from each opponent as they put in themselves. Talk at the table is part of the game and may be false."
 }
 
 // Deal starts a hand. A seat new to the game sits down with the starting
 // stack, and a seat with no chips is not dealt in.
-func (r Holdem) Deal(game json.RawMessage, seats []SeatID, seed Seed) (Hand, []Event, error) {
+func (r Rules) Deal(game json.RawMessage, seats []engine.SeatID, seed engine.Seed) (engine.Hand, []engine.Event, error) {
 	if r.SmallBlind < 1 || r.BigBlind < r.SmallBlind || r.StartingStack < 1 {
 		return nil, nil, errors.New("the blinds or the starting stack are wrong")
 	}
-	state := holdemGame{Stacks: map[SeatID]int{}}
+	state := holdemGame{Stacks: map[engine.SeatID]int{}}
 	if len(game) > 0 {
 		if err := json.Unmarshal(game, &state); err != nil {
 			return nil, nil, fmt.Errorf("reading the game: %w", err)
 		}
 		if state.Stacks == nil {
-			state.Stacks = map[SeatID]int{}
+			state.Stacks = map[engine.SeatID]int{}
 		}
 	}
 	var players []seatChips
@@ -59,7 +62,7 @@ func (r Holdem) Deal(game json.RawMessage, seats []SeatID, seed Seed) (Hand, []E
 	}
 	slices.SortFunc(players, func(a, b seatChips) int { return int(a.Seat - b.Seat) })
 	if len(players) < 2 {
-		return nil, nil, errors.New("a hand needs two players with chips")
+		return nil, nil, fmt.Errorf("%w: fewer than two players have chips", engine.ErrGameOver)
 	}
 	// The button moves to the first seat in the hand after the last button.
 	button := players[0].Seat
@@ -69,29 +72,31 @@ func (r Holdem) Deal(game json.RawMessage, seats []SeatID, seed Seed) (Hand, []E
 			break
 		}
 	}
-	h, err := newHoldem(players, button, r.SmallBlind, r.BigBlind, NewDeck(seed))
+	h, err := newHoldem(players, button, r.SmallBlind, r.BigBlind, cards.NewDeck(seed), state)
 	if err != nil {
 		return nil, nil, err
 	}
-	h.game = state
 	return h, slices.Clone(h.log), nil
 }
 
 type seatChips struct {
-	Seat  SeatID
+	Seat  engine.SeatID
 	Chips int
 }
 
 type holdemPlayer struct {
-	seat     SeatID
-	stack    int
-	hole     []Card
-	folded   bool
-	allIn    bool
-	street   int // put in on this street
-	total    int // put in on the whole hand
-	acted    bool
-	canRaise bool
+	seat   engine.SeatID
+	stack  int
+	hole   []cards.Card
+	folded bool
+	allIn  bool
+	street int // put in on this street
+	total  int // put in on the whole hand
+	acted  bool
+	// facedAt is the bet the player had matched or made when it last
+	// acted on this street. The player may raise again only when the bet
+	// has grown by at least a full raise since then.
+	facedAt int
 }
 
 func (p *holdemPlayer) canAct() bool { return !p.folded && !p.allIn }
@@ -99,31 +104,33 @@ func (p *holdemPlayer) canAct() bool { return !p.folded && !p.allIn }
 var holdemStreets = []string{"preflop", "flop", "turn", "river", "showdown"}
 
 type holdemPot struct {
-	Amount   int      `json:"amount"`
-	Winners  []SeatID `json:"winners"`
-	Eligible []SeatID `json:"eligible"`
-	Hand     string   `json:"hand,omitempty"`
+	Amount   int             `json:"amount"`
+	Winners  []engine.SeatID `json:"winners"`
+	Eligible []engine.SeatID `json:"eligible"`
+	Hand     string          `json:"hand,omitempty"`
 }
 
-// holdem is one hand, from the blinds to the pots. It is a port of the
-// site's HoldemHand. Heads up, the button posts the small blind and acts
+// holdemHand is one hand, from the blinds to the pots. Heads up, the button posts the small blind and acts
 // first before the flop and last after it. With three or more, the blinds
 // are the two seats after the button, and the seat after the big blind
 // acts first before the flop. A big blind short of the blind still leaves
 // the full blind to call. A raise must be at least the last full raise, the
-// big blind at first, and an all-in raise smaller than that does not
-// reopen the betting for players who have already acted. Pots are split by
+// big blind at first. An all-in raise smaller than that does not reopen the
+// betting for a player who has already acted, unless the all-ins since it
+// last acted add up to a full raise, as the rule "Re-Opening the Bet" of
+// the Poker Tournament Directors Association has it
+// (https://www.pokertda.com/view-poker-tda-rules/). Pots are split by
 // what each player put in, and an odd chip goes to the first winner after
 // the button.
-type holdem struct {
-	deck       *Deck
+type holdemHand struct {
+	deck       *cards.Deck
 	players    []*holdemPlayer
-	log        []Event
+	log        []engine.Event
 	toAct      int // index into players, or -1
-	board      []Card
-	button     SeatID
-	sbSeat     SeatID
-	bbSeat     SeatID
+	board      []cards.Card
+	button     engine.SeatID
+	sbSeat     engine.SeatID
+	bbSeat     engine.SeatID
 	sb, bb     int
 	street     int // 0 preflop to 3 river, and 4 when the hand is over
 	currentBet int
@@ -133,13 +140,16 @@ type holdem struct {
 	game       holdemGame
 }
 
-func newHoldem(seats []seatChips, button SeatID, sb, bb int, deck *Deck) (*holdem, error) {
-	h := &holdem{deck: deck, toAct: -1, button: button, sb: sb, bb: bb}
+// newHoldem deals a hand. game is the state carried from the last hand,
+// which the hand updates when it ends, even when it ends here because every
+// player is all in from the blinds.
+func newHoldem(seats []seatChips, button engine.SeatID, sb, bb int, deck *cards.Deck, game holdemGame) (*holdemHand, error) {
+	h := &holdemHand{deck: deck, toAct: -1, button: button, sb: sb, bb: bb, game: game}
 	sorted := slices.Clone(seats)
 	slices.SortFunc(sorted, func(a, b seatChips) int { return int(a.Seat - b.Seat) })
 	for _, s := range sorted {
 		if s.Chips > 0 {
-			h.players = append(h.players, &holdemPlayer{seat: s.Seat, stack: s.Chips, canRaise: true})
+			h.players = append(h.players, &holdemPlayer{seat: s.Seat, stack: s.Chips})
 		}
 	}
 	if len(h.players) < 2 {
@@ -170,9 +180,9 @@ func newHoldem(seats []seatChips, button SeatID, sb, bb int, deck *Deck) (*holde
 			p.hole = append(p.hole, c)
 		}
 	}
-	h.emit("button", button, Everyone, holdemDetail{})
+	h.emit("button", button, engine.Everyone, holdemDetail{})
 	for _, p := range h.players {
-		h.emit("hole", p.seat, OnlySeats(p.seat), holdemDetail{Cards: cardStrings(p.hole)})
+		h.emit("hole", p.seat, engine.OnlySeats(p.seat), holdemDetail{Cards: cards.Strings(p.hole)})
 	}
 	h.put(sbi, sb, "small-blind")
 	h.put(bbi, bb, "big-blind")
@@ -202,7 +212,7 @@ type holdemDetail struct {
 	Pot    *holdemPot `json:"pot,omitempty"`
 }
 
-func (h *holdem) emit(kind string, seat SeatID, a Audience, d holdemDetail) {
+func (h *holdemHand) emit(kind string, seat engine.SeatID, a engine.Audience, d holdemDetail) {
 	if h.street < len(holdemStreets) && d.Street == "" {
 		d.Street = holdemStreets[h.street]
 	}
@@ -210,24 +220,24 @@ func (h *holdem) emit(kind string, seat SeatID, a Audience, d holdemDetail) {
 	if err != nil {
 		panic(err) // a plain struct of strings and numbers always marshals
 	}
-	h.log = append(h.log, Event{Kind: kind, Seat: seat, Audience: a, Detail: raw})
+	h.log = append(h.log, engine.Event{Kind: kind, Seat: seat, Audience: a, Detail: raw})
 }
 
-func (h *holdem) index(seat SeatID) int {
+func (h *holdemHand) index(seat engine.SeatID) int {
 	return slices.IndexFunc(h.players, func(p *holdemPlayer) bool { return p.seat == seat })
 }
 
-func (h *holdem) player(seat SeatID) *holdemPlayer {
+func (h *holdemHand) player(seat engine.SeatID) *holdemPlayer {
 	if i := h.index(seat); i >= 0 {
 		return h.players[i]
 	}
 	return nil
 }
 
-func (h *holdem) next(i int) int { return (i + 1) % len(h.players) }
-func (h *holdem) over() bool     { return h.street == 4 }
+func (h *holdemHand) next(i int) int { return (i + 1) % len(h.players) }
+func (h *holdemHand) over() bool     { return h.street == 4 }
 
-func (h *holdem) pot() int {
+func (h *holdemHand) pot() int {
 	n := 0
 	for _, p := range h.players {
 		n += p.total
@@ -235,7 +245,7 @@ func (h *holdem) pot() int {
 	return n
 }
 
-func (h *holdem) put(i, amount int, kind string) {
+func (h *holdemHand) put(i, amount int, kind string) {
 	p := h.players[i]
 	n := min(amount, p.stack)
 	p.stack -= n
@@ -244,15 +254,15 @@ func (h *holdem) put(i, amount int, kind string) {
 	if p.stack == 0 {
 		p.allIn = true
 	}
-	h.emit(kind, p.seat, Everyone, holdemDetail{Amount: n, To: p.street})
+	h.emit(kind, p.seat, engine.Everyone, holdemDetail{Amount: n, To: p.street})
 }
 
-func (h *holdem) needs(p *holdemPlayer) bool {
+func (h *holdemHand) needs(p *holdemPlayer) bool {
 	return p.canAct() && (!p.acted || p.street < h.currentBet)
 }
 
 // nextNeeding returns the next player after index i who has to act, or -1.
-func (h *holdem) nextNeeding(i int) int {
+func (h *holdemHand) nextNeeding(i int) int {
 	for k := 1; k <= len(h.players); k++ {
 		j := (i + k) % len(h.players)
 		if h.needs(h.players[j]) {
@@ -262,9 +272,9 @@ func (h *holdem) nextNeeding(i int) int {
 	return -1
 }
 
-func (h *holdem) toActSeat() (SeatID, bool) {
+func (h *holdemHand) toActSeat() (engine.SeatID, bool) {
 	if h.toAct < 0 {
-		return NoSeat, false
+		return engine.NoSeat, false
 	}
 	return h.players[h.toAct].seat, true
 }
@@ -277,7 +287,7 @@ type holdemLegal struct {
 	minTo, maxTo int // a bet or raise is to a total for the street
 }
 
-func (h *holdem) legal() holdemLegal {
+func (h *holdemHand) legal() holdemLegal {
 	if h.toAct < 0 {
 		return holdemLegal{}
 	}
@@ -288,9 +298,11 @@ func (h *holdem) legal() holdemLegal {
 		l.hasCall, l.call = true, min(toCall, p.stack)
 	}
 	// A raise needs chips beyond the call, the right to raise, and someone
-	// left who could answer it.
+	// left who could answer it. A player that has acted on this street has
+	// the right again only when the bet has grown by a full raise since.
 	others := slices.ContainsFunc(h.players, func(o *holdemPlayer) bool { return o != p && o.canAct() })
-	if p.canRaise && p.stack > toCall && others {
+	reopened := !p.acted || h.currentBet-p.facedAt >= h.lastRaise
+	if reopened && p.stack > toCall && others {
 		l.canRaise = true
 		l.maxTo = p.street + p.stack
 		l.minTo = h.currentBet + h.lastRaise
@@ -304,31 +316,31 @@ func (h *holdem) legal() holdemLegal {
 	return l
 }
 
-func (h *holdem) options() []Option {
+func (h *holdemHand) options() []engine.Option {
 	l := h.legal()
-	var out []Option
+	var out []engine.Option
 	if l.fold {
-		out = append(out, Option{Kind: "fold"})
+		out = append(out, engine.Option{Kind: "fold"})
 	}
 	if l.check {
-		out = append(out, Option{Kind: "check"})
+		out = append(out, engine.Option{Kind: "check"})
 	}
 	if l.hasCall {
-		out = append(out, Option{Kind: "call", Value: strconv.Itoa(l.call)})
+		out = append(out, engine.Option{Kind: "call", Value: strconv.Itoa(l.call)})
 	}
 	if l.canRaise {
 		kind := "raise"
 		if h.currentBet == 0 {
 			kind = "bet"
 		}
-		out = append(out, Option{Kind: kind, Min: l.minTo, Max: l.maxTo})
+		out = append(out, engine.Option{Kind: kind, Min: l.minTo, Max: l.maxTo})
 	}
 	return out
 }
 
 // act plays a move for the seat to act. A move the rules do not allow is
 // refused with the reason and changes nothing.
-func (h *holdem) act(m Move) error {
+func (h *holdemHand) act(m engine.Move) error {
 	if h.toAct < 0 {
 		return errors.New("nobody is to act")
 	}
@@ -340,12 +352,12 @@ func (h *holdem) act(m Move) error {
 			return errors.New("there is nothing to call, so check rather than fold")
 		}
 		p.folded = true
-		h.emit("fold", p.seat, Everyone, holdemDetail{To: p.street})
+		h.emit("fold", p.seat, engine.Everyone, holdemDetail{To: p.street})
 	case "check":
 		if !l.check {
 			return errors.New("there is a bet to call, so check is not allowed")
 		}
-		h.emit("check", p.seat, Everyone, holdemDetail{To: p.street})
+		h.emit("check", p.seat, engine.Everyone, holdemDetail{To: p.street})
 	case "call":
 		if !l.hasCall {
 			return errors.New("there is nothing to call")
@@ -365,29 +377,18 @@ func (h *holdem) act(m Move) error {
 		if to < l.minTo || to > l.maxTo {
 			return fmt.Errorf("a %s must be to between %d and %d", m.Kind, l.minTo, l.maxTo)
 		}
-		size := to - h.currentBet
-		h.put(h.toAct, to-p.street, m.Kind)
-		if size >= h.lastRaise {
+		// A full raise sets the size of the next one. A short all-in leaves
+		// it, and each player that has acted answers it, raising again only
+		// if the all-ins since it last acted add up to a full raise.
+		if size := to - h.currentBet; size >= h.lastRaise {
 			h.lastRaise = size
-			for _, o := range h.players {
-				if o != p && o.canAct() {
-					o.acted, o.canRaise = false, true
-				}
-			}
-		} else {
-			// A short all-in: whoever already acted must answer it but may
-			// not raise again.
-			for _, o := range h.players {
-				if o != p && o.canAct() && o.acted {
-					o.acted, o.canRaise = false, false
-				}
-			}
 		}
+		h.put(h.toAct, to-p.street, m.Kind)
 		h.currentBet = to
 	default:
 		return errors.New("a move is fold, check, call, bet or raise")
 	}
-	p.acted = true
+	p.acted, p.facedAt = true, h.currentBet
 	live := 0
 	for _, o := range h.players {
 		if !o.folded {
@@ -404,18 +405,18 @@ func (h *holdem) act(m Move) error {
 	return nil
 }
 
-func (h *holdem) deal() (Card, error) { return h.deck.Deal() }
+func (h *holdemHand) deal() (cards.Card, error) { return h.deck.Deal() }
 
 // endStreet ends a round of betting: the next street is dealt, the board is
 // run out when nobody is left to bet, or the hand ends.
-func (h *holdem) endStreet() error {
+func (h *holdemHand) endStreet() error {
 	for {
 		if h.street == 3 {
 			return h.finish()
 		}
 		h.street++
 		for _, p := range h.players {
-			p.street, p.acted, p.canRaise = 0, false, true
+			p.street, p.acted, p.facedAt = 0, false, 0
 		}
 		h.currentBet, h.lastRaise = 0, h.bb
 		if _, err := h.deal(); err != nil { // the burn card
@@ -425,7 +426,7 @@ func (h *holdem) endStreet() error {
 		if h.street == 1 {
 			n = 3
 		}
-		var dealt []Card
+		var dealt []cards.Card
 		for k := 0; k < n; k++ {
 			c, err := h.deal()
 			if err != nil {
@@ -434,7 +435,7 @@ func (h *holdem) endStreet() error {
 			dealt = append(dealt, c)
 		}
 		h.board = append(h.board, dealt...)
-		h.emit(holdemStreets[h.street], NoSeat, Everyone, holdemDetail{Cards: cardStrings(dealt)})
+		h.emit(holdemStreets[h.street], engine.NoSeat, engine.Everyone, holdemDetail{Cards: cards.Strings(dealt)})
 		canAct := 0
 		for _, p := range h.players {
 			if p.canAct() {
@@ -452,7 +453,7 @@ func (h *holdem) endStreet() error {
 	}
 }
 
-func (h *holdem) finish() error {
+func (h *holdemHand) finish() error {
 	h.toAct = -1
 	var contenders []*holdemPlayer
 	for _, p := range h.players {
@@ -462,11 +463,11 @@ func (h *holdem) finish() error {
 	}
 	if len(contenders) == 1 {
 		w := contenders[0]
-		pot := holdemPot{Amount: h.pot(), Winners: []SeatID{w.seat}, Eligible: []SeatID{w.seat}}
+		pot := holdemPot{Amount: h.pot(), Winners: []engine.SeatID{w.seat}, Eligible: []engine.SeatID{w.seat}}
 		w.stack += pot.Amount
 		h.results = []holdemPot{pot}
 		h.street = 4
-		h.emit("pot", w.seat, Everyone, holdemDetail{Pot: &pot, Street: "showdown"})
+		h.emit("pot", w.seat, engine.Everyone, holdemDetail{Pot: &pot, Street: "showdown"})
 		h.close()
 		return nil
 	}
@@ -478,13 +479,13 @@ func (h *holdem) finish() error {
 		}
 		h.board = append(h.board, c)
 	}
-	values := map[SeatID]HandValue{}
+	values := map[engine.SeatID]HandValue{}
 	for _, p := range contenders {
 		values[p.seat] = BestHand(append(slices.Clone(p.hole), h.board...))
 	}
 	h.street = 4
 	for _, p := range contenders {
-		h.emit("show", p.seat, Everyone, holdemDetail{Cards: cardStrings(p.hole), Hand: values[p.seat].Describe()})
+		h.emit("show", p.seat, engine.Everyone, holdemDetail{Cards: cards.Strings(p.hole), Hand: values[p.seat].Describe()})
 	}
 	// One pot for each level of contribution, merged with the level below
 	// when the same players may win it.
@@ -555,16 +556,16 @@ func (h *holdem) finish() error {
 			r.Eligible = append(r.Eligible, p.seat)
 		}
 		h.results = append(h.results, r)
-		h.emit("pot", NoSeat, Everyone, holdemDetail{Pot: &r})
+		h.emit("pot", engine.NoSeat, engine.Everyone, holdemDetail{Pot: &r})
 	}
 	h.close()
 	return nil
 }
 
 // close writes the hand's stacks into the game carried to the next hand.
-func (h *holdem) close() {
+func (h *holdemHand) close() {
 	if h.game.Stacks == nil {
-		h.game.Stacks = map[SeatID]int{}
+		h.game.Stacks = map[engine.SeatID]int{}
 	}
 	for _, p := range h.players {
 		h.game.Stacks[p.seat] = p.stack
@@ -573,20 +574,20 @@ func (h *holdem) close() {
 	h.game.Hands++
 }
 
-func (h *holdem) Turns() []Turn {
+func (h *holdemHand) Turns() []engine.Turn {
 	s, ok := h.toActSeat()
 	if !ok {
 		return nil
 	}
-	return []Turn{{Seat: s, Hand: s, Options: h.options()}}
+	return []engine.Turn{{Seat: s, Hand: s, Options: h.options()}}
 }
 
-func (h *holdem) Apply(t Turn, m Move) ([]Event, error) {
+func (h *holdemHand) Apply(t engine.Turn, m engine.Move) ([]engine.Event, error) {
 	s, ok := h.toActSeat()
 	if !ok || t.Seat != s || t.Hand != s {
-		return nil, ErrNotYourTurn
+		return nil, engine.ErrNotYourTurn
 	}
-	current := Turn{Seat: s, Hand: s, Options: h.options()}
+	current := engine.Turn{Seat: s, Hand: s, Options: h.options()}
 	if err := current.Allows(m); err != nil {
 		return nil, err
 	}
@@ -597,46 +598,47 @@ func (h *holdem) Apply(t Turn, m Move) ([]Event, error) {
 	return slices.Clone(h.log[n:]), nil
 }
 
-func (h *holdem) Fallback(Turn) Move {
+func (h *holdemHand) Fallback(engine.Turn) engine.Move {
 	if h.legal().check {
-		return Move{Kind: "check"}
+		return engine.Move{Kind: "check"}
 	}
-	return Move{Kind: "fold"}
+	return engine.Move{Kind: "fold"}
 }
 
 // holdemSeatView is one seat as a viewer sees it.
 type holdemSeatView struct {
-	Seat     SeatID   `json:"seat"`
-	Stack    int      `json:"stack"`
-	Bet      int      `json:"bet"`
-	Total    int      `json:"total"`
-	Folded   bool     `json:"folded,omitempty"`
-	AllIn    bool     `json:"allIn,omitempty"`
-	Cards    []string `json:"cards,omitempty"`
-	HandName string   `json:"handName,omitempty"`
+	Seat     engine.SeatID `json:"seat"`
+	Stack    int           `json:"stack"`
+	Bet      int           `json:"bet"`
+	Total    int           `json:"total"`
+	Folded   bool          `json:"folded,omitempty"`
+	AllIn    bool          `json:"allIn,omitempty"`
+	Cards    []string      `json:"cards,omitempty"`
+	HandName string        `json:"handName,omitempty"`
 }
 
 type holdemView struct {
 	Street     string           `json:"street"`
-	Button     SeatID           `json:"button"`
-	SmallBlind SeatID           `json:"smallBlind"`
-	BigBlind   SeatID           `json:"bigBlind"`
+	Button     engine.SeatID    `json:"button"`
+	SmallBlind engine.SeatID    `json:"smallBlind"`
+	BigBlind   engine.SeatID    `json:"bigBlind"`
 	Blinds     [2]int           `json:"blinds"`
 	Board      []string         `json:"board"`
 	Pot        int              `json:"pot"`
 	CurrentBet int              `json:"currentBet"`
-	ToAct      SeatID           `json:"toAct,omitempty"`
+	ToAct      engine.SeatID    `json:"toAct,omitempty"`
 	Seats      []holdemSeatView `json:"seats"`
 	Pots       []holdemPot      `json:"pots,omitempty"`
+	Showdown   bool             `json:"showdown,omitempty"`
 }
 
 // View shows a seat its own cards, a watcher every seat's cards, and
 // everyone the cards of the players still in at a showdown.
-func (h *holdem) View(v Viewer) json.RawMessage {
+func (h *holdemHand) View(v engine.Viewer) json.RawMessage {
 	out := holdemView{
 		Street: holdemStreets[h.street], Button: h.button, SmallBlind: h.sbSeat, BigBlind: h.bbSeat,
-		Blinds: [2]int{h.sb, h.bb}, Board: cardStrings(h.board), Pot: h.pot(), CurrentBet: h.currentBet,
-		Pots: h.results,
+		Blinds: [2]int{h.sb, h.bb}, Board: cards.Strings(h.board), Pot: h.pot(), CurrentBet: h.currentBet,
+		Pots: h.results, Showdown: h.showdown,
 	}
 	if s, ok := h.toActSeat(); ok {
 		out.ToAct = s
@@ -644,8 +646,8 @@ func (h *holdem) View(v Viewer) json.RawMessage {
 	for _, p := range h.players {
 		sv := holdemSeatView{Seat: p.seat, Stack: p.stack, Bet: p.street, Total: p.total, Folded: p.folded, AllIn: p.allIn}
 		shown := h.over() && h.showdown && !p.folded
-		if v.Watcher || (v.Seat != NoSeat && v.Seat == p.seat) || shown {
-			sv.Cards = cardStrings(p.hole)
+		if v.Watcher || (v.Seat != engine.NoSeat && v.Seat == p.seat) || shown {
+			sv.Cards = cards.Strings(p.hole)
 			if len(h.board) >= 3 {
 				sv.HandName = BestHand(append(slices.Clone(p.hole), h.board...)).Describe()
 			}
@@ -665,19 +667,19 @@ type holdemSummary struct {
 	Shown []holdemSeatView `json:"shown,omitempty"`
 }
 
-func (h *holdem) Result() (Result, bool) {
+func (h *holdemHand) Result() (engine.Result, bool) {
 	if !h.over() {
-		return Result{}, false
+		return engine.Result{}, false
 	}
 	game, err := json.Marshal(h.game)
 	if err != nil {
 		panic(err) // a map of numbers always marshals
 	}
-	sum := holdemSummary{Board: cardStrings(h.board), Pots: h.results}
+	sum := holdemSummary{Board: cards.Strings(h.board), Pots: h.results}
 	if h.showdown {
 		for _, p := range h.players {
 			if !p.folded {
-				sum.Shown = append(sum.Shown, holdemSeatView{Seat: p.seat, Stack: p.stack, Cards: cardStrings(p.hole),
+				sum.Shown = append(sum.Shown, holdemSeatView{Seat: p.seat, Stack: p.stack, Cards: cards.Strings(p.hole),
 					HandName: BestHand(append(slices.Clone(p.hole), h.board...)).Describe()})
 			}
 		}
@@ -686,15 +688,15 @@ func (h *holdem) Result() (Result, bool) {
 	if err != nil {
 		panic(err)
 	}
-	res := Result{Game: game, Summary: summary}
-	var seats []SeatID
+	res := engine.Result{Game: game, Summary: summary}
+	var seats []engine.SeatID
 	for s := range h.game.Stacks {
 		seats = append(seats, s)
 	}
 	slices.Sort(seats)
 	for _, s := range seats {
 		dealt := h.player(s) != nil
-		res.Standings = append(res.Standings, Standing{Seat: s, Score: h.game.Stacks[s], Dealt: dealt})
+		res.Standings = append(res.Standings, engine.Standing{Seat: s, Score: h.game.Stacks[s], Dealt: dealt})
 		if dealt && h.game.Stacks[s] > 0 {
 			res.InPlay = append(res.InPlay, s)
 		}

@@ -1,7 +1,6 @@
-package games
+package cards
 
 import (
-	"bytes"
 	"strings"
 	"testing"
 )
@@ -23,22 +22,8 @@ func TestCardsParseAndPrint(t *testing.T) {
 	}
 }
 
-func TestNewSeedReadsAllOfItsBytes(t *testing.T) {
-	src := bytes.Repeat([]byte{7}, 32)
-	s, err := NewSeed(bytes.NewReader(src))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(s[:], src) {
-		t.Fatal("the seed is not the bytes read")
-	}
-	if _, err := NewSeed(bytes.NewReader(src[:31])); err == nil {
-		t.Fatal("a short source made a seed")
-	}
-}
-
 func TestTheShuffleIsDeterministicFromTheSeed(t *testing.T) {
-	var a, b Seed
+	var a, b [32]byte
 	b[0] = 1
 	d1, d2, d3 := NewDeck(a), NewDeck(a), NewDeck(b)
 	if d1.Count() != 52 {
@@ -67,7 +52,7 @@ func TestTheShuffleIsDeterministicFromTheSeed(t *testing.T) {
 // depends on a saved seed dealing the same cards forever, so a change to
 // the shuffle must fail here rather than silently change old hands.
 func TestTheShuffleNeverChanges(t *testing.T) {
-	var zero Seed
+	var zero [32]byte
 	got := deckString(NewDeck(zero))
 	if got != pinnedZeroSeedOrder {
 		t.Fatalf("the zero seed's order changed:\n got %s\nwant %s", got, pinnedZeroSeedOrder)
